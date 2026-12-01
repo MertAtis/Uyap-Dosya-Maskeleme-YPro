@@ -47,6 +47,7 @@ import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from datetime import datetime
 from collections import Counter
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -264,6 +265,7 @@ class MaskRegistry:
         self._addr_keys: List[Tuple[str, str]] = []  # (normalize anahtar, etiket)
         self.occurrences: Counter = Counter()          # tür -> maskelenen yer sayısı
         self._seed: Dict[str, Set[str]] = {}            # ön taramada öğrenilen değerler (bellek içi)
+        self._kv_cache: Dict[Tuple[str, int], frozenset] = {}  # known_values önbelleği (yeni etikette sıfırlanır)
         # Kişi ad-soyad kaydı (ön taramada toplanır, freeze_persons() sonrası sabitlenir)
         self._person_roles: Dict[str, Counter] = {}
         self._person_display: Dict[str, str] = {}
@@ -372,19 +374,25 @@ class MaskRegistry:
             self._next[kind] += 1
             lab = f"[{self.PREFIX[kind]}_{self._next[kind]}]"
             self._labels[(kind, k)] = lab
+            self._kv_cache.clear()
             if kind == "adres" and k:
                 self._addr_keys.append((k, lab))
         return lab
 
     def known_values(self, kind: str, min_len: int = 1) -> Set[str]:
         """Bu türde etiketlenmiş normalize değerler (yalnızca bellek içi eşleştirme için)."""
-        vals = {k for (kd, k) in self._labels if kd == kind and k.isdigit()}
-        vals |= self._seed.get(kind, set())
-        return {v for v in vals if len(v) >= min_len}
+        cached = self._kv_cache.get((kind, min_len))
+        if cached is None:
+            vals = {k for (kd, k) in self._labels if kd == kind and k.isdigit()}
+            vals |= self._seed.get(kind, set())
+            cached = frozenset(v for v in vals if len(v) >= min_len)
+            self._kv_cache[(kind, min_len)] = cached
+        return set(cached)
 
     def seed(self, kind: str, values: Set[str]) -> None:
         """Ön taramada (bağlamıyla) tespit edilmiş değerleri, bağlamsız geçtikleri yerde de tanımak için ekler."""
         self._seed.setdefault(kind, set()).update(values)
+        self._kv_cache.clear()
 
     def distinct(self, kind: str) -> int:
         """Bu türde kaç farklı etiket üretildi."""
@@ -1136,6 +1144,72 @@ class UyapRedactor:
         except Exception:
             return False
 
+    _RX_CACHE: Dict[Tuple, "re.Pattern"] = {}
+
+    @classmethod
+    def _cached_rx(cls, key: Tuple, build: Callable[[], "re.Pattern"]) -> "re.Pattern":
+        """Bilinen değer kümesinden kurulan regex'leri (hesap/sicil/TCKN) küme başına bir kez derler."""
+        rx = cls._RX_CACHE.get(key)
+        if rx is None:
+            if len(cls._RX_CACHE) > 512:
+                cls._RX_CACHE.clear()
+            rx = build()
+            cls._RX_CACHE[key] = rx
+        return rx
+
+    @staticmethod
+    def _group_identical_files(paths: List[str], max_workers: int = 4) -> Dict[int, List[int]]:
+        """
+        Bayt bayt aynı dosyaları gruplar: {ilk_indeks: [o içeriğe sahip tüm indeksler]}.
+        Anahtarlar `paths` sırasıyla (ilk görülme) eklenir. Okunamayan dosya kendi başına grup olur.
+        OCR'ın aynı evrak kopyalarında tekrar çalışmasını önlemek için kullanılır (yalnızca bellekte).
+        """
+        import hashlib
+
+        def _digest(p: str) -> Optional[Tuple[int, str]]:
+            try:
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                return os.path.getsize(p), h.hexdigest()
+            except OSError:
+                return None
+
+        if len(paths) >= 4:
+            with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+                digests = list(pool.map(_digest, paths))
+        else:
+            digests = [_digest(p) for p in paths]
+
+        groups: Dict[int, List[int]] = {}
+        first_by_key: Dict[Tuple[int, str], int] = {}
+        for i, key in enumerate(digests):
+            if key is None:
+                groups[i] = [i]
+                continue
+            rep = first_by_key.get(key)
+            if rep is None:
+                first_by_key[key] = i
+                groups[i] = [i]
+            else:
+                groups[rep].append(i)
+        return groups
+
+    @staticmethod
+    def _rebase_ocr_header(raw: Optional[str], rep_path: str, path: str) -> Optional[str]:
+        """
+        Bayt bayt aynı kopyanın OCR sonucunu o kopyaya uyarlar: ham OCR metninin tek dosyaya özgü
+        kısmı ilk satırdaki '# <dosya adı>' başlığıdır; temsilcinin adı kopyanın adıyla değiştirilir.
+        Başlık beklenen biçimde değilse None döner (çağıran dosyayı ayrıca kendisi okur).
+        """
+        if not raw or rep_path == path:
+            return raw
+        old_head = f"# {os.path.basename(rep_path)}\n\n"
+        if not raw.startswith(old_head):
+            return None
+        return f"# {os.path.basename(path)}\n\n" + raw[len(old_head):]
+
     @staticmethod
     def _source_has_md_derivative(full_p: str, src_folder: str) -> bool:
         """Kaynakta <ad>.md / <ad>.<uzantı>.md türevi (aynı dizinde veya _kaynak/ öneki
@@ -1179,7 +1253,9 @@ class UyapRedactor:
     OFFICE_DOC_EXTS = (".docx", ".doc", ".xlsx", ".pages")
     OCR_DOC_EXTS = (".pdf", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".heic")
     OCR_PRESCAN_MAX_MEM_BYTES = 200 * 1024 * 1024  # Ön tarama ham OCR bellek tavanı (200 MB)
-    ARCHIVE_EXTS = (".eyp", ".zip")
+    RAW_TEXT_CACHE_MAX_BYTES = 150 * 1024 * 1024  # Metin belgeleri tek-okuma önbellek tavanı (150 MB)
+    ARCHIVE_EXTS = (".eyp", ".zip", ".7z")
+    SEVENZIP_MAGIC = b"7z\xbc\xaf\x27\x1c"
     EYP_META_EXTS = (".rels", ".xml", ".psmdcp")
     IGNORED_SIG_EXTS = (".imz", ".p7s", ".sig", ".cer")
     IGNORED_BASENAMES = (".DS_Store", "Thumbs.db", "thumbs.db")
@@ -1497,6 +1573,29 @@ class UyapRedactor:
 
         return True
 
+    _MRZ_BLOCK_3_RE = re.compile(
+        r'(?m)^[ \t]*(?:I[<D][A-Z0-9< ]{10,}|P<[A-Z0-9< ]{10,})[ \t]*\r?\n[ \t]*[\d<]{6,}[A-Z0-9< ]{10,}[ \t]*\r?\n[ \t]*[A-Z0-9< ]+<+[A-Z0-9< ]+[ \t]*$'
+    )
+    _MRZ_BLOCK_2_RE = re.compile(
+        r'(?m)^[ \t]*P<[A-Z0-9< ]{15,}[ \t]*\r?\n[ \t]*[A-Z0-9< ]{20,}[ \t]*$'
+    )
+    _MRZ_SINGLE_RE = re.compile(
+        r'(?m)^[ \t]*(?:(?:I<TUR|IDTUR|P<TUR|P<)[A-Z0-9< ]{10,}|[0-9]{6,7}[MFmf<][0-9< ]{6,}[A-Z<]{3}[A-Z0-9< ]*|[A-Z0-9< ]+<{2,}[A-Z0-9< ]{8,})[ \t]*$'
+    )
+
+    _TCKN_GROUPED_RE = re.compile(r'(?<![\d.,/])[1-9](?:[ .]?\d){10}(?![\d])(?![.,/]\d)')
+    _TCKN_3332_RE = re.compile(r'\d{3} \d{3} \d{3} \d{2}')
+    _MRZ_CHEVRON_LINE_RE = re.compile(r'(?m)^(?P<lead>[ \t#>*_\-]*)(?P<body>[^\n]*<{3,}[^\n]*?)[ \t]*$')
+    _IBAN_CHECKSUM_RE = re.compile(r'(?<!\d)T[ \t]?R(?P<num>\d{24})(?!\d)')
+
+    @staticmethod
+    def _iban_mod97_ok(digits24: str) -> bool:
+        """TR IBAN (TR + 24 hane) ISO 7064 mod-97 sağlaması."""
+        if len(digits24) != 24 or not digits24.isdigit():
+            return False
+        # Ülke kodu sona taşınır: T=29, R=27
+        return int(digits24[2:] + "2927" + digits24[:2]) % 97 == 1
+
     @classmethod
     def redact_mrz(cls, text: str, registry: Optional[MaskRegistry] = None) -> Tuple[str, int]:
         """
@@ -1507,31 +1606,54 @@ class UyapRedactor:
         """
         count = 0
 
-        # 1. 3 Satırlı TD1 Kimlik Kartı MRZ bloğu
-        p_block_3 = re.compile(
-            r'(?m)^[ \t]*(?:I[<D][A-Z0-9< ]{10,}|P<[A-Z0-9< ]{10,})[ \t]*\r?\n[ \t]*[\d<]{6,}[A-Z0-9< ]{10,}[ \t]*\r?\n[ \t]*[A-Z0-9< ]+<+[A-Z0-9< ]+[ \t]*$'
-        )
-
         def repl_block(m: re.Match) -> str:
             nonlocal count
             count += 1
             return cls._mask("mrz", m.group(0), registry)
 
-        text = p_block_3.sub(repl_block, text)
-
-        # 2. 2 Satırlı TD3 Pasaport MRZ bloğu
-        p_block_2 = re.compile(
-            r'(?m)^[ \t]*P<[A-Z0-9< ]{15,}[ \t]*\r?\n[ \t]*[A-Z0-9< ]{20,}[ \t]*$'
-        )
-        text = p_block_2.sub(repl_block, text)
+        if "<" in text:
+            # 1. 3 Satırlı TD1 Kimlik Kartı MRZ bloğu
+            text = cls._MRZ_BLOCK_3_RE.sub(repl_block, text)
+            # 2. 2 Satırlı TD3 Pasaport MRZ bloğu
+            text = cls._MRZ_BLOCK_2_RE.sub(repl_block, text)
 
         # 3. Bağımsız / Parçalanmış tekil MRZ satırları (Fallback)
-        p_single_mrz = re.compile(
-            r'(?m)^[ \t]*(?:(?:I<TUR|IDTUR|P<TUR|P<)[A-Z0-9< ]{10,}|[0-9]{6,7}[MFmf<][0-9< ]{6,}[A-Z<]{3}[A-Z0-9< ]*|[A-Z0-9< ]+<{2,}[A-Z0-9< ]{8,})[ \t]*$'
-        )
-        text = p_single_mrz.sub(repl_block, text)
+        text = cls._MRZ_SINGLE_RE.sub(repl_block, text)
+
+        # 4. OCR'ı bozulmuş MRZ satırları: '<<<' içeren satırda ad-soyad (SOYAD<<AD) ve TCKN/belge no
+        # parçaları bulunur; hukuki metinde '<<<' geçmez, satırın tamamı MRZ olarak maskelenir.
+        if "<<<" in text:
+            def repl_chevron(m: re.Match) -> str:
+                nonlocal count
+                body = m.group('body')
+                if cls._has_mask(body) and not re.search(r'[A-Za-z0-9]{2,}', re.sub(r'\[[^\]]*\]', '', body)):
+                    return m.group(0)
+                count += 1
+                return m.group('lead') + cls._mask("mrz", body, registry)
+
+            text = cls._MRZ_CHEVRON_LINE_RE.sub(repl_chevron, text)
 
         return text, count
+
+    _IBAN_MAIN_RE = re.compile(
+        r'(?im)(?:^|(?<=[\s\*\_\(\[\"\'\:\-\^\|])|(?<=^[Il1\|])|(?<=[\s\(\:][Il1\|]))[Tİ][RA][ \t\^\.\-:]*(?:[0-9lIOoSB][ \t\^\.\-:]*){23}[0-9lIOoSB](?:[0-9]{1,2})?(?:[A-Za-z](?![A-Za-z0-9]))?(?![0-9])'
+    )
+    _IBAN_GROUPED_RE = re.compile(
+        r'(?<![A-Za-z0-9])TR\d{2}(?:[ \t]+\d{4}){2}(?:(?:[ \t]+|[ \t]*\r?\n[ \t]*(?:[/\-][ \t]*)?)\d{1,4}(?![\d.]))+'
+    )
+    _IBAN_OCR_LEN_RE = re.compile(r'(?<![A-Za-z0-9])TR\d{2}\d+(?: \d+){0,2}(?![\d.,]\d)')
+    _CARD_LABELED_RE = re.compile(
+        r'(?i)(?P<label>\b(?:KART\s*NO|(?:KRED[İI]|BANKA)\s*KART[Iİ](?:\s*NO)?)[\s\*:]+)(?P<card>(?:\d{4}[\s\-]?){3}\d{4}|\d{16})\b'
+    )
+    _CARD_LUHN_RE = re.compile(r'(?<![0-9A-Za-z])(?P<card>[45]\d{15})(?![0-9A-Za-z])')
+    _CARD_SPACED_RE = re.compile(r'(?<![\d\w])(?P<card>[3-6]\d{3}(?:[ \-]\d{4}){3})(?![\d\w])')
+    _CARD_SPACED_EXCL_RE = re.compile(r'(?i)mersis|ref|bpm|barkod|evrak|dekont')
+    _CARD_PARTIAL_RE = re.compile(
+        r'(?<![\d\w])(?P<card>\d{4}[ \-]?\d{2}[\*xX]{2}[ \-]?[\*xX]{4}[ \-]?[\d]{4}|\d{4}[ \-]?[\*xX]{4}[ \-]?[\*xX]{4}[ \-]\d{4}|\d{6}[\*xX]{6}\d{4})(?![\d\w])'
+    )
+    _IBAN_ML_RE = re.compile(
+        r'TR(?=\d{2})(?:(?:[ \t\.\-]|[ \t]*\r?\n(?:[ \t]*\r?\n)?[ \t#\*\|]*)*[0-9]){24}(?![0-9])'
+    )
 
     @classmethod
     def redact_iban(cls, text: str, registry: Optional[MaskRegistry] = None) -> Tuple[str, int]:
@@ -1546,9 +1668,6 @@ class UyapRedactor:
           numaralarını yakalar.
         """
         count = 0
-        pattern = re.compile(
-            r'(?im)(?:^|(?<=[\s\*\_\(\[\"\'\:\-\^\|])|(?<=^[Il1\|])|(?<=[\s\(\:][Il1\|]))[Tİ][RA][ \t\^\.\-:]*(?:[0-9lIOoSB][ \t\^\.\-:]*){23}[0-9lIOoSB](?:[0-9]{1,2})?(?:[A-Za-z](?![A-Za-z0-9]))?(?![0-9])'
-        )
 
         def repl(m: re.Match) -> str:
             nonlocal count
@@ -1559,52 +1678,52 @@ class UyapRedactor:
                 return cls._mask("iban", raw, registry)
             return raw
 
-        redacted = pattern.sub(repl, text)
+        redacted = cls._IBAN_MAIN_RE.sub(repl, text)
 
-        # 2A-2. Dörtlü gruplarla yazılmış IBAN: satır sonunda bölünmüş veya OCR'ın 1-4 hane
-        # eksik okuduğu biçimler ("TR12 3456 7890 1234\n5678 9012", "TR12 ... 9012 3:")
-        p_grouped = re.compile(
-            r'(?<![A-Za-z0-9])TR\d{2}(?:[ \t]+\d{4}){2}(?:(?:[ \t]+|[ \t]*\r?\n[ \t]*(?:[/\-][ \t]*)?)\d{1,4}(?![\d.]))+'
-        )
+        if "TR" in redacted:
+            # 2A-2. Dörtlü gruplarla yazılmış IBAN
+            def repl_grouped(m: re.Match) -> str:
+                nonlocal count
+                raw = m.group(0)
+                if sum(c.isdigit() for c in raw) < 18:
+                    return raw
+                count += 1
+                return cls._mask("iban", raw, registry)
 
-        def repl_grouped(m: re.Match) -> str:
-            nonlocal count
-            raw = m.group(0)
-            if sum(c.isdigit() for c in raw) < 18:
-                return raw
-            count += 1
-            return cls._mask("iban", raw, registry)
+            redacted = cls._IBAN_GROUPED_RE.sub(repl_grouped, redacted)
 
-        redacted = p_grouped.sub(repl_grouped, redacted)
+            # 2A-3. OCR'ın hane düşürdüğü/eklediği IBAN: "TR" + 18-26 rakam, en çok 2 tek boşlukla
+            def repl_ocr_len(m: re.Match) -> str:
+                nonlocal count
+                raw = m.group(0)
+                if not 18 <= sum(c.isdigit() for c in raw) <= 26:
+                    return raw
+                count += 1
+                return cls._mask("iban", raw, registry)
 
-        # 2A-3. OCR'ın hane düşürdüğü/eklediği IBAN: "TR" + 18-26 rakam, en çok 2 tek boşlukla
-        p_ocr_len = re.compile(r'(?<![A-Za-z0-9])TR\d{2}\d+(?: \d+){0,2}(?![\d.,]\d)')
+            redacted = cls._IBAN_OCR_LEN_RE.sub(repl_ocr_len, redacted)
 
-        def repl_ocr_len(m: re.Match) -> str:
-            nonlocal count
-            raw = m.group(0)
-            if not 18 <= sum(c.isdigit() for c in raw) <= 26:
-                return raw
-            count += 1
-            return cls._mask("iban", raw, registry)
+        # 2A-4. Önceki sözcüğe yapışık ("…x1xTR12…") veya 'T R' ayrık yazılmış IBAN: sınır koşulu
+        # aranmaz, ancak yalnızca ISO mod-97 sağlaması tutan TR + 24 hane maskelenir.
+        if "TR" in redacted or "T R" in redacted or "T\tR" in redacted:
+            def repl_checksum(m: re.Match) -> str:
+                nonlocal count
+                if not cls._iban_mod97_ok(m.group('num')):
+                    return m.group(0)
+                count += 1
+                return cls._mask("iban", m.group(0), registry)
 
-        redacted = p_ocr_len.sub(repl_ocr_len, redacted)
+            redacted = cls._IBAN_CHECKSUM_RE.sub(repl_checksum, redacted)
 
         # 2B-1. Etiketli 16 haneli Kredi / ATM Kartı Numarası
-        p_card_labeled = re.compile(
-            r'(?i)(?P<label>\b(?:KART\s*NO|(?:KRED[İI]|BANKA)\s*KART[Iİ](?:\s*NO)?)[\s\*:]+)(?P<card>(?:\d{4}[\s\-]?){3}\d{4}|\d{16})\b'
-        )
-
         def repl_card_labeled(m: re.Match) -> str:
             nonlocal count
             count += 1
             return f"{m.group('label')}{cls._mask('kart', m.group('card'), registry)}"
 
-        redacted = p_card_labeled.sub(repl_card_labeled, redacted)
+        redacted = cls._CARD_LABELED_RE.sub(repl_card_labeled, redacted)
 
         # 2B-2. Bağımsız 16 haneli Luhn algoritmasından geçen Visa/Mastercard numaraları
-        p_card_luhn = re.compile(r'(?<![0-9A-Za-z])(?P<card>[45]\d{15})(?![0-9A-Za-z])')
-
         def repl_card_luhn(m: re.Match) -> str:
             nonlocal count
             val = m.group('card')
@@ -1613,51 +1732,42 @@ class UyapRedactor:
                 return cls._mask("kart", val, registry)
             return val
 
-        redacted = p_card_luhn.sub(repl_card_luhn, redacted)
+        redacted = cls._CARD_LUHN_RE.sub(repl_card_luhn, redacted)
 
         # 2B-3. 4-4-4-4 boşluklu/tireli kart numarası: kart ağı öneki (3-6) + Luhn şartı
-        # (Mersis "0929 0810 0339 0757" gibi 0 ile başlayan kurum numaraları korunur)
-        p_card_spaced = re.compile(r'(?<![\d\w])(?P<card>[3-6]\d{3}(?:[ \-]\d{4}){3})(?![\d\w])')
-
         def repl_card_spaced(m: re.Match) -> str:
             nonlocal count
             val = m.group('card')
             before = m.string[max(0, m.start() - 30):m.start()]
-            if re.search(r'(?i)mersis|ref|bpm|barkod|evrak|dekont', before):
+            if cls._CARD_SPACED_EXCL_RE.search(before):
                 return val
             if cls.is_valid_luhn(val):
                 count += 1
                 return cls._mask("kart", val, registry)
             return val
 
-        redacted = p_card_spaced.sub(repl_card_spaced, redacted)
+        redacted = cls._CARD_SPACED_RE.sub(repl_card_spaced, redacted)
 
-        # 2B-4. Banka tarafından kısmen maskelenmiş kart no ("5406 67** **** 1234", "4532 **** **** 3337", "540667******1234")
-        p_card_partial = re.compile(
-            r'(?<![\d\w])(?P<card>\d{4}[ \-]?\d{2}[\*xX]{2}[ \-]?[\*xX]{4}[ \-]?\d{4}|\d{4}[ \-]?[\*xX]{4}[ \-]?[\*xX]{4}[ \-]\d{4}|\d{6}[\*xX]{6}\d{4})(?![\d\w])'
-        )
+        # 2B-4. Banka tarafından kısmen maskelenmiş kart no
+        if "*" in redacted or "x" in redacted or "X" in redacted:
+            def repl_card_partial(m: re.Match) -> str:
+                nonlocal count
+                count += 1
+                return cls._mask("kart", m.group('card'), registry)
 
-        def repl_card_partial(m: re.Match) -> str:
-            nonlocal count
-            count += 1
-            return cls._mask("kart", m.group('card'), registry)
+            redacted = cls._CARD_PARTIAL_RE.sub(repl_card_partial, redacted)
 
-        redacted = p_card_partial.sub(repl_card_partial, redacted)
+        # 2C. Satırlara/başlıklara bölünmüş IBAN
+        if "TR" in redacted and "\n" in redacted:
+            def repl_iban_ml(m: re.Match) -> str:
+                nonlocal count
+                raw = m.group(0)
+                if '\n' not in raw:
+                    return raw
+                count += 1
+                return cls._mask("iban", raw, registry)
 
-        # 2C. Satırlara/başlıklara bölünmüş IBAN ("### 34019161 4610 TR4100\n\n### 010000\n\n### 413246 ...")
-        p_iban_ml = re.compile(
-            r'TR(?=\d{2})(?:(?:[ \t\.\-]|[ \t]*\r?\n(?:[ \t]*\r?\n)?[ \t#\*\|]*)*[0-9]){24}(?![0-9])'
-        )
-
-        def repl_iban_ml(m: re.Match) -> str:
-            nonlocal count
-            raw = m.group(0)
-            if '\n' not in raw:
-                return raw
-            count += 1
-            return cls._mask("iban", raw, registry)
-
-        redacted = p_iban_ml.sub(repl_iban_ml, redacted)
+            redacted = cls._IBAN_ML_RE.sub(repl_iban_ml, redacted)
         return redacted, count
 
     # Hesap/müşteri/kart numarası sütun başlıkları (tablo hücresi tam eşleşmesi, ascii-katlanmış)
@@ -1674,6 +1784,25 @@ class UyapRedactor:
             x = x.replace(a, b)
         return re.sub(r'[\s\.:_/]+', ' ', x).strip()
 
+    _ACC_NUM_FIRST_RE = re.compile(
+        r'(?i)(?P<pre>)(?<![\d\w/\.])(?P<num>\d[\d\-]{4,22}\d)(?P<post>\s+(?:numaral[ıi]|no\.?lu|no\'lu|nolu)\s+'
+        r'(?:\w+\s+){0,2}?(?:hesa[bp]|mevduat|kredi\s+kart))'
+    )
+    _ACC_LABELED_RE = re.compile(
+        r'(?i)(?P<pre>\b(?:hesap|m[uü]şteri|musteri)\s*(?:no|numaras[ıi]|numara)\b\.?[ \t\*]*[:\-]?[ \t\*]*)'
+        r'(?P<num>\d[\d\- ]{3,22}\d)(?![\d/]|[.,]\d)(?P<post>)'
+    )
+    _ACC_YEAR_RE = re.compile(r'(?:19|20)\d{2}')
+    _ACC_DUMP_RE = re.compile(
+        r'(?im)(?P<pre>^[ \t#\*]*)(?P<num>(?=[0-9A-Z]*\d[0-9A-Z]*\d[0-9A-Z]*\d[0-9A-Z]*\d)[0-9A-Z]{6,14})'
+        r'(?P<post>\s+(?:TL|TRY|USD|EUR|GBP|ALT[İI]N)\s+(?:Vadesiz|Vadeli|Yat[ıi]r[ıi]m|Kredi|Mevduat|Kart))'
+    )
+    _ACC_BEFORE_IBAN_RE = re.compile(
+        r'(?P<pre>(?:^|(?<=[\s#\|])))(?P<num>\d{6,10})(?P<post>[ \t]+\d{3,5}[ \t]+)(?=\[IBAN_)'
+    )
+    _ACC_DASHED_RE = re.compile(r'(?<![\d\w-])(?P<pre>)(?P<num>\d{4}-\d{7,9}-\d{3})(?![\d\w-])(?P<post>)')
+    _ACC_TBL_SEP_RE = re.compile(r'[\s\-:|]+')
+
     @classmethod
     def redact_account(cls, text: str, registry: Optional[MaskRegistry] = None) -> Tuple[str, int]:
         """
@@ -1686,43 +1815,47 @@ class UyapRedactor:
         """
         count = 0
 
-        # 1. Tablo sütunları
-        lines = text.split('\n')
-        acc_cols: Set[int] = set()
-        card_cols: Set[int] = set()
-        for i, line in enumerate(lines):
-            st = line.strip()
-            if not (st.startswith('|') and st.endswith('|') and st.count('|') >= 3):
-                acc_cols, card_cols = set(), set()
-                continue
-            cells = st[1:-1].split('|')
-            folded = [cls._fold(c) for c in cells]
-            hdr_acc = {j for j, c in enumerate(folded) if cls._ACCOUNT_HEADER_RE.match(c)}
-            hdr_card = {j for j, c in enumerate(folded) if cls._CARD_HEADER_RE.match(c)}
-            if hdr_acc or hdr_card:
-                acc_cols, card_cols = hdr_acc, hdr_card
-                continue
-            if not (acc_cols or card_cols) or re.fullmatch(r'[\s\-:|]+', st):
-                continue
-            changed = False
-            for j in sorted(acc_cols | card_cols):
-                if j >= len(cells):
+        # 1. Tablo sütunları (yalnızca metinde '|' varsa)
+        if '|' in text:
+            lines = text.split('\n')
+            acc_cols: Set[int] = set()
+            card_cols: Set[int] = set()
+            any_line_changed = False
+            for i, line in enumerate(lines):
+                st = line.strip()
+                if not (st.startswith('|') and st.endswith('|') and st.count('|') >= 3):
+                    acc_cols, card_cols = set(), set()
                     continue
-                cell = cells[j]
-                val = cell.strip()
-                if not val or re.search(cls.MASK_ANY_RE, val) or sum(c.isdigit() for c in val) < 4:
+                cells = st[1:-1].split('|')
+                folded = [cls._fold(c) for c in cells]
+                hdr_acc = {j for j, c in enumerate(folded) if cls._ACCOUNT_HEADER_RE.match(c)}
+                hdr_card = {j for j, c in enumerate(folded) if cls._CARD_HEADER_RE.match(c)}
+                if hdr_acc or hdr_card:
+                    acc_cols, card_cols = hdr_acc, hdr_card
                     continue
-                kind = "kart" if j in card_cols else "hesap"
-                lead = cell[:len(cell) - len(cell.lstrip())]
-                trail = cell[len(cell.rstrip()):]
-                cells[j] = f"{lead}{cls._mask(kind, val, registry)}{trail}"
-                count += 1
-                changed = True
-            if changed:
-                indent = line[:len(line) - len(line.lstrip())]
-                tail = line[len(line.rstrip()):]
-                lines[i] = f"{indent}|{'|'.join(cells)}|{tail}"
-        text = '\n'.join(lines)
+                if not (acc_cols or card_cols) or cls._ACC_TBL_SEP_RE.fullmatch(st):
+                    continue
+                changed = False
+                for j in sorted(acc_cols | card_cols):
+                    if j >= len(cells):
+                        continue
+                    cell = cells[j]
+                    val = cell.strip()
+                    if not val or cls._CORR_MASK_RE.search(val) or sum(c.isdigit() for c in val) < 4:
+                        continue
+                    kind = "kart" if j in card_cols else "hesap"
+                    lead = cell[:len(cell) - len(cell.lstrip())]
+                    trail = cell[len(cell.rstrip()):]
+                    cells[j] = f"{lead}{cls._mask(kind, val, registry)}{trail}"
+                    count += 1
+                    changed = True
+                if changed:
+                    indent = line[:len(line) - len(line.lstrip())]
+                    tail = line[len(line.rstrip()):]
+                    lines[i] = f"{indent}|{'|'.join(cells)}|{tail}"
+                    any_line_changed = True
+            if any_line_changed:
+                text = '\n'.join(lines)
 
         def repl_num(m: re.Match) -> str:
             nonlocal count
@@ -1730,47 +1863,29 @@ class UyapRedactor:
             return f"{m.group('pre')}{cls._mask('hesap', m.group('num'), registry)}{m.group('post')}"
 
         # 2. "4653104 numaralı hesap(ı)", "20278199 nolu hesabı"
-        p_num_first = re.compile(
-            r'(?i)(?P<pre>)(?<![\d\w/\.])(?P<num>\d[\d\-]{4,22}\d)(?P<post>\s+(?:numaral[ıi]|no\.?lu|no\'lu|nolu)\s+'
-            r'(?:\w+\s+){0,2}?(?:hesa[bp]|mevduat|kredi\s+kart))'
-        )
-        text = p_num_first.sub(repl_num, text)
+        text = cls._ACC_NUM_FIRST_RE.sub(repl_num, text)
 
         # 3. Etiketli: "Hesap No: 12345678", "hesap numarası 1234-5678901", "Müşteri No : 3693612"
-        p_labeled = re.compile(
-            r'(?i)(?P<pre>\b(?:hesap|m[uü]şteri|musteri)\s*(?:no|numaras[ıi]|numara)\b\.?[ \t\*]*[:\-]?[ \t\*]*)'
-            r'(?P<num>\d[\d\- ]{3,22}\d)(?![\d/]|[.,]\d)(?P<post>)'
-        )
-
         def repl_labeled(m: re.Match) -> str:
             num = m.group('num').strip()
-            if re.fullmatch(r'(?:19|20)\d{2}', num):
+            if cls._ACC_YEAR_RE.fullmatch(num):
                 return m.group(0)
             return repl_num(m)
 
-        text = p_labeled.sub(repl_labeled, text)
+        text = cls._ACC_LABELED_RE.sub(repl_labeled, text)
 
         # 4. Döküm satırı: "01014015 TL Vadesiz 0.00"
-        p_dump = re.compile(
-            r'(?im)(?P<pre>^[ \t#\*]*)(?P<num>(?=[0-9A-Z]*\d[0-9A-Z]*\d[0-9A-Z]*\d[0-9A-Z]*\d)[0-9A-Z]{6,14})'
-            r'(?P<post>\s+(?:TL|TRY|USD|EUR|GBP|ALT[İI]N)\s+(?:Vadesiz|Vadeli|Yat[ıi]r[ıi]m|Kredi|Mevduat|Kart))'
-        )
-        text = p_dump.sub(repl_num, text)
+        text = cls._ACC_DUMP_RE.sub(repl_num, text)
 
         # 5. IBAN maskesinden hemen önce gelen "müşteri no + ek no" ("### 34019161 4610 [IBAN_1]")
-        p_before_iban = re.compile(
-            r'(?P<pre>(?:^|(?<=[\s#\|])))(?P<num>\d{6,10})(?P<post>[ \t]+\d{3,5}[ \t]+)(?=' + cls.MASK_ANY_RE + r')'
-        )
+        if "[IBAN_" in text:
+            def repl_before_iban(m: re.Match) -> str:
+                nonlocal count
+                count += 1
+                # Yalnızca müşteri no maskelenir; ek no (5001, 5002 ...) tek başına tanımlayıcı değildir
+                return f"{cls._mask('hesap', m.group('num'), registry)}{m.group('post')}"
 
-        def repl_before_iban(m: re.Match) -> str:
-            nonlocal count
-            if not re.match(r'\[IBAN_', m.string[m.end():m.end() + 6]):
-                return m.group(0)
-            count += 1
-            # Yalnızca müşteri no maskelenir; ek no (5001, 5002 ...) tek başına tanımlayıcı değildir
-            return f"{cls._mask('hesap', m.group('num'), registry)}{m.group('post')}"
-
-        text = p_before_iban.sub(repl_before_iban, text)
+            text = cls._ACC_BEFORE_IBAN_RE.sub(repl_before_iban, text)
 
         # 6. Klasörde hesap bağlamında tespit edilmiş hesap numarası başka yerde çıplak geçerse
         if registry is not None:
@@ -1778,12 +1893,17 @@ class UyapRedactor:
         else:
             known = set()
         if known:
-            alt = "|".join(sorted((re.escape(k) for k in known), key=len, reverse=True))
-            p_known = re.compile(r'(?<!\d)(?P<pre>)(?P<num>' + alt + r')(?!\d)(?P<post>)')
+            p_known = cls._cached_rx(
+                ("hesap_known", frozenset(known)),
+                lambda: re.compile(
+                    r'(?<!\d)(?P<pre>)(?P<num>'
+                    + "|".join(sorted((re.escape(k) for k in known), key=len, reverse=True))
+                    + r')(?!\d)(?P<post>)'
+                ),
+            )
             text = p_known.sub(repl_num, text)
         # 7. Banka döküm biçimi "2450-61231007-728" (şube-hesap-ek)
-        p_dashed = re.compile(r'(?<![\d\w-])(?P<pre>)(?P<num>\d{4}-\d{7,9}-\d{3})(?![\d\w-])(?P<post>)')
-        text = p_dashed.sub(repl_num, text)
+        text = cls._ACC_DASHED_RE.sub(repl_num, text)
 
         return text, count
 
@@ -2081,6 +2201,24 @@ class UyapRedactor:
 
         text = p_labeled_ocr.sub(repl_labeled_ocr, text)
 
+        # 1A-1c. Boşluk/nokta ile gruplanmış 11 hane ("V.D. No: 123 456 789 01"): normalize hali klasörde
+        # bilinen bir TCKN ise her yerde; bilinmiyorsa yalnızca 3-3-3-2 düzeninde ve TCKN algoritması
+        # tutuyorsa maskelenir (gerçek kişinin vergi numarası TCKN'sidir).
+        def repl_grouped_tckn(m: re.Match) -> str:
+            nonlocal count
+            raw = m.group(0)
+            digits = re.sub(r'\D', '', raw)
+            if len(digits) != 11 or digits[0] == '0':
+                return raw
+            if digits in local_known or (
+                cls._TCKN_3332_RE.fullmatch(raw) and cls.is_valid_tckn(digits)
+            ):
+                count += 1
+                return cls._mask('tckn', raw, registry)
+            return raw
+
+        text = cls._TCKN_GROUPED_RE.sub(repl_grouped_tckn, text)
+
         # 1A-2. Sayı önce, etiket sonra gelen durumlar (9-13 hane; örn: "12345678901 T.C'nolu")
         # Etiketten sonra harf gelmemeli: "TCK 141", "TCMB kuru", "TCDD" etiket sayılmaz.
         p_num_first = re.compile(
@@ -2159,17 +2297,19 @@ class UyapRedactor:
 
         # 1B-3. Bilinen TCKN'ler için İlk 5 Hane (prefix5) veya Son 4 Hane (suffix4) Bulanık Eşleştirmesi (Known TCKN Fuzzy Match)
         if local_known:
-            prefixes = sorted({kt[:5] for kt in local_known if len(kt) == 11})
-            suffixes = sorted({kt[-4:] for kt in local_known if len(kt) == 11})
-            pref_union = "|".join(re.escape(p) for p in prefixes)
-            suff_union = "|".join(re.escape(s) for s in suffixes)
+            def _build_tckn_fuzzy() -> "re.Pattern":
+                prefixes = sorted({kt[:5] for kt in local_known if len(kt) == 11})
+                suffixes = sorted({kt[-4:] for kt in local_known if len(kt) == 11})
+                pref_union = "|".join(re.escape(p) for p in prefixes)
+                suff_union = "|".join(re.escape(s) for s in suffixes)
+                return re.compile(
+                    rf'(?<![A-Za-z0-9\./])(?P<num>'
+                    rf'(?:[1-9]?(?:{pref_union})[0-9lIOoJ|/ ]{{4,8}}[0-9lIOoJ])|'
+                    rf'(?:[1-9][0-9lIOoJ|/ ]{{5,8}}(?:{suff_union}))'
+                    rf')(?![A-Za-z0-9\./])'
+                )
 
-            p_fuzzy = re.compile(
-                rf'(?<![A-Za-z0-9\./])(?P<num>'
-                rf'(?:[1-9]?(?:{pref_union})[0-9lIOoJ|/ ]{{4,8}}[0-9lIOoJ])|'
-                rf'(?:[1-9][0-9lIOoJ|/ ]{{5,8}}(?:{suff_union}))'
-                rf')(?![A-Za-z0-9\./])'
-            )
+            p_fuzzy = cls._cached_rx(("tckn_fuzzy", frozenset(local_known)), _build_tckn_fuzzy)
 
             def repl_fuzzy(m: re.Match) -> str:
                 nonlocal count
@@ -2216,6 +2356,26 @@ class UyapRedactor:
         text = p_partial.sub(repl_partial, text)
         return text, count
 
+    _PHONE_MAIN_RE = re.compile(
+        r'(?<!\d)(?:(?:\+?90[\s.-]?)?(?:\(0\)|0)[\s.-]?|\+?90[\s.-]?)?(?:\(?5\d{2}\)?|\(05\d{2}\))[\s.-]?\d{3}[\s.-]?(?:\d{2}[\s.-]?\d{2}|\d{4})(?!\d)'
+    )
+    _PHONE_EXCL_RE = re.compile(
+        r'(?i)(?:\b(?:vergi(?:\s+no)?|vkn|v\.?\s?d\.?|mersis|esas|karar|dosya|evrak|barkod|'
+        r'sicil|iban|hesap|müşteri|po[lI]i[cç]e|sipariş|takip|fatura(?:\s+no)?|seri|'
+        r'abone\s+no|abone\s+numara\w*|belge|say[ıi]|ref(?:erans)?|işlem|sorgu|dekont|'
+        r'bpm|uets|kep|kay[ıi]t\s+no)\b)'
+        r'(?:(?!(?:tel(?:efon)?|gsm|cep|irtibat|ileti[şs]im)\w*)[^\r\n\d]){0,40}$'
+    )
+    _PHONE_BEFORE_RE = re.compile(
+        r'(?i)\b(?:kay[ıi]tl[ıi]\w*|tel(?:efon)?\w*|gsm|cep|hat(?:t[ıi]\w*)?|numara\w*|irtibat\w*|'
+        r'ileti[şs]im\w*|arayan\w*|aranan\w*|hts|abone\w*|mobil)\b'
+    )
+    _PHONE_AFTER_RE = re.compile(
+        r'(?i)\b(?:numaral[ıi]|nolu|no\'lu|numaras[ıi]|numaralar[ıi]|hat(?:t[ıi](?:n[ıi]?|n|m|nd[ae])?)?|'
+        r'gsm|telefon\w*|abone\w*|ile\s+görüş\w*|ar[aı]d\w*|mesaj\w*|sms)\b'
+    )
+    _PHONE_LIST_SEP_RE = re.compile(r'^(?:\s*,\s*|\s+ve\s+)$', re.IGNORECASE)
+
     @classmethod
     def redact_phone(cls, text: str, registry: Optional[MaskRegistry] = None) -> Tuple[str, int]:
         r"""
@@ -2227,30 +2387,14 @@ class UyapRedactor:
         Başında 0/+90 olmayan 10 haneli adaylarda bağlam, liste, satır yalnızlığı ve registry doğrulaması yapar.
         Tarihler (05.06.2024), kanun maddeleri (5237), para tutarları (500.000 TL) ve dosya esas numaraları korunur.
         """
-        pattern = re.compile(
-            r'(?<!\d)(?:(?:\+?90[\s.-]?)?(?:\(0\)|0)[\s.-]?|\+?90[\s.-]?)?(?:\(?5\d{2}\)?|\(05\d{2}\))[\s.-]?\d{3}[\s.-]?(?:\d{2}[\s.-]?\d{2}|\d{4})(?!\d)'
-        )
-        matches = list(pattern.finditer(text))
+        matches = list(cls._PHONE_MAIN_RE.finditer(text))
         if not matches:
             return text, 0
 
-        # ASLA telefon sayılmayacak önekler (0–40 karakter önce; "abone no/numarası" hariç tutulur,
-        # yalın "abone" telefon bağlamıdır)
-        excl_re = re.compile(
-            r'(?i)(?:\b(?:vergi(?:\s+no)?|vkn|v\.?\s?d\.?|mersis|esas|karar|dosya|evrak|barkod|'
-            r'sicil|iban|hesap|müşteri|po[lI]i[cç]e|sipariş|takip|fatura(?:\s+no)?|seri|'
-            r'abone\s+no|abone\s+numara\w*|belge|say[ıi]|ref(?:erans)?|işlem|sorgu|dekont|'
-            r'bpm|uets|kep|kay[ıi]t\s+no)\b)'
-            r'(?:(?!(?:tel(?:efon)?|gsm|cep|irtibat|ileti[şs]im)\w*)[^\r\n\d]){0,40}$'
-        )
-        phone_before_re = re.compile(
-            r'(?i)\b(?:kay[ıi]tl[ıi]\w*|tel(?:efon)?\w*|gsm|cep|hat(?:t[ıi]\w*)?|numara\w*|irtibat\w*|'
-            r'ileti[şs]im\w*|arayan\w*|aranan\w*|hts|abone\w*|mobil)\b'
-        )
-        phone_after_re = re.compile(
-            r'(?i)\b(?:numaral[ıi]|nolu|no\'lu|numaras[ıi]|numaralar[ıi]|hat(?:t[ıi](?:n[ıi]?|n|m|nd[ae])?)?|'
-            r'gsm|telefon\w*|abone\w*|ile\s+görüş\w*|ar[aı]d\w*|mesaj\w*|sms)\b'
-        )
+        excl_re = cls._PHONE_EXCL_RE
+        phone_before_re = cls._PHONE_BEFORE_RE
+        phone_after_re = cls._PHONE_AFTER_RE
+        list_sep_re = cls._PHONE_LIST_SEP_RE
         known_phones = registry.known_values("telefon", min_len=10) if registry is not None else set()
 
         n = len(matches)
@@ -2261,10 +2405,19 @@ class UyapRedactor:
         for i, m in enumerate(matches):
             raw = m.group(0)
             s, e = m.start(), m.end()
-            # "/" ile bitişik (ör. Esas No: 2025/5321234567) asla telefon değildir
-            if (s > 0 and text[s - 1] == "/") or (e < len(text) and text[e] == "/"):
+            # "/" ile bitişik (ör. Esas No: 2025/5321234567) telefon değildir. Yalnızca SONDAKİ "/"
+            # ("Telefon/Fax: 0532 123 45 67/ E-posta") 0/+90 önekli ve ayraçlı ya da telefon bağlamlı
+            # numarada istisnadır.
+            if s > 0 and text[s - 1] == "/":
                 excluded[i] = True
                 continue
+            if e < len(text) and text[e] == "/":
+                lead = raw.lstrip()
+                formatted = lead.startswith(("0", "+90", "(")) and bool(re.search(r'\d[\s.\-]\d', raw))
+                ctx = "\n".join(text[max(0, s - 60):s].split("\n")[-2:])
+                if not (formatted or phone_before_re.search(ctx)):
+                    excluded[i] = True
+                    continue
             digits = re.sub(r'\D', '', raw)
             is_bare10 = (
                 len(digits) == 10
@@ -2310,7 +2463,6 @@ class UyapRedactor:
                 confirmed[i] = True
 
         # e) Virgül veya "ve" ile ayrılmış listede başka eleman telefon olarak maskelendiyse
-        list_sep_re = re.compile(r'^(?:\s*,\s*|\s+ve\s+)$', re.IGNORECASE)
         changed = True
         while changed:
             changed = False
@@ -2603,13 +2755,21 @@ class UyapRedactor:
             k6 = sorted((k for k in known if len(k) >= 6), key=len, reverse=True)
             k5 = sorted(k for k in known if len(k) == 5)
             if k6:
-                p_k6 = re.compile(
-                    r'(?P<lead>)(?<![\d\.,/])(?P<sicil>' + "|".join(map(re.escape, k6)) + r')(?![\d\.,/])'
-                    + not_sicil
+                p_k6 = cls._cached_rx(
+                    ("sicil_k6", tuple(k6), not_sicil),
+                    lambda: re.compile(
+                        r'(?P<lead>)(?<![\d\.,/])(?P<sicil>' + "|".join(map(re.escape, k6)) + r')(?![\d\.,/])'
+                        + not_sicil
+                    ),
                 )
                 text = p_k6.sub(repl6, text)
             if k5:
-                p_k5 = re.compile(r'(?m)^(?P<lead>[ \t#\*]*)(?P<sicil>' + "|".join(map(re.escape, k5)) + r')(?=[ \t\*]*$)')
+                p_k5 = cls._cached_rx(
+                    ("sicil_k5", tuple(k5)),
+                    lambda: re.compile(
+                        r'(?m)^(?P<lead>[ \t#\*]*)(?P<sicil>' + "|".join(map(re.escape, k5)) + r')(?=[ \t\*]*$)'
+                    ),
+                )
                 text = p_k5.sub(repl6, text)
 
         return text, count
@@ -4094,6 +4254,9 @@ class UyapRedactor:
         """
         if registry._persons_frozen or not texts or not registry._person_order:
             return
+        weak_keys = [k for k in registry._person_order if k not in registry._person_strong]
+        if not weak_keys:
+            return
         full_corpus = "\n".join(t for t in texts if t)
         if not full_corpus:
             return
@@ -4105,10 +4268,7 @@ class UyapRedactor:
         )
         corp_word_rx = re.compile(r'^([A-ZÇĞİÖŞÜÂÎÛ][A-Za-zÇĞİÖŞÜçğıöşüâîûÂÎÛ]*)')
         to_remove: List[str] = []
-        for k in list(registry._person_order):
-            # Tüzel kişi güvenlik ağı yalnızca güçlü kanıtı (A/C/D/D2/E) olmayan adayları çıkarır
-            if k in registry._person_strong:
-                continue
+        for k in weak_keys:
             ftoks = registry._person_tokens.get(k)
             if not ftoks:
                 continue
@@ -4284,6 +4444,10 @@ class UyapRedactor:
                 for cand_name, b_role in hits:
                     registry.add_person(cand_name, b_role)
 
+    _JUDICIAL_PRESENCE_RE = re.compile(
+        r'(?i)h[aâ]k[iı]m|savc|k[aâ]t[iı][bp]|kal[iı][bp]|mak[iı]n|ba[sş]kan|\b[uü]ye\b|zab[ıi]t|reis|naip'
+    )
+
     @classmethod
     def collect_persons_from_text(
         cls,
@@ -4291,6 +4455,7 @@ class UyapRedactor:
         registry: MaskRegistry,
         ocr: bool = False,
         weak_ocr_acc: Optional[Dict] = None,
+        judicial_only: bool = False,
     ) -> None:
         """
         Yalnızca yüksek kesinlikli (A-D) kalıplardan gerçek kişi ad-soyadlarını çıkarır ve
@@ -4298,6 +4463,8 @@ class UyapRedactor:
         ocr=True iken zayıf (B) kalıp en az 2 farklı satır (veya zaten kayıtlı kişi) şartına bağlıdır.
         """
         if not text or registry._persons_frozen:
+            return
+        if judicial_only and not cls._JUDICIAL_PRESENCE_RE.search(text):
             return
         local_acc: Optional[Dict] = None
         acc: Optional[Dict] = None
@@ -4389,6 +4556,8 @@ class UyapRedactor:
             seg_text: str, seg_role: str, line_idx: int, allow_wrap_join: bool = False
         ) -> bool:
             is_jud_r = seg_role in MaskRegistry.JUDICIAL_ROLES
+            if judicial_only and not is_jud_r:
+                return False
             parts = [p for p in cls._INLINE_SPLIT_RE.split(seg_text) if p.strip()]
             if not parts and seg_text.strip():
                 parts = [seg_text]
@@ -4687,64 +4856,65 @@ class UyapRedactor:
                         return True
                     return False
 
-                for m_b in cls._PROSE_ROLE_RE.finditer(raw_line):
-                    _s_b, _e_b = m_b.start("name"), m_b.end("name")
-                    _register_prose_match(
-                        m_b.group("name"),
-                        MaskRegistry.normalize_person_role(m_b.group("role")),
-                        raw_line[max(0, _s_b - 80):_s_b],
-                        raw_line[_e_b:_e_b + 80],
-                    )
-                for m_pl in cls._PROSE_PLURAL_ROLE_RE.finditer(raw_line):
-                    pl_role = MaskRegistry.normalize_person_role(m_pl.group("role"))
-                    if not pl_role or pl_role == "KİŞİ":
-                        continue
-                    _s_pl, _e_pl = m_pl.start("name"), m_pl.end("name")
-                    if not _register_prose_match(
-                        m_pl.group("name"),
-                        pl_role,
-                        raw_line[max(0, _s_pl - 80):_s_pl],
-                        raw_line[_e_pl:_e_pl + 80],
-                    ):
-                        continue
-                    pos = _e_pl
-                    line_len = len(raw_line)
-                    while pos < line_len:
-                        m_suf = cls._PLURAL_SUF_RE.match(raw_line, pos)
-                        if m_suf and m_suf.end() > pos:
-                            pos = m_suf.end()
-                        m_sep = cls._PLURAL_SEP_RE.match(raw_line, pos)
-                        if not m_sep:
-                            break
-                        cand_start = m_sep.end()
-                        m_next = cls._PLURAL_NEXT_RE.match(raw_line, cand_start)
-                        if not m_next:
-                            break
-                        next_end = m_next.end("name")
+                if not judicial_only:
+                    for m_b in cls._PROSE_ROLE_RE.finditer(raw_line):
+                        _s_b, _e_b = m_b.start("name"), m_b.end("name")
+                        _register_prose_match(
+                            m_b.group("name"),
+                            MaskRegistry.normalize_person_role(m_b.group("role")),
+                            raw_line[max(0, _s_b - 80):_s_b],
+                            raw_line[_e_b:_e_b + 80],
+                        )
+                    for m_pl in cls._PROSE_PLURAL_ROLE_RE.finditer(raw_line):
+                        pl_role = MaskRegistry.normalize_person_role(m_pl.group("role"))
+                        if not pl_role or pl_role == "KİŞİ":
+                            continue
+                        _s_pl, _e_pl = m_pl.start("name"), m_pl.end("name")
                         if not _register_prose_match(
-                            m_next.group("name"),
+                            m_pl.group("name"),
                             pl_role,
-                            raw_line[max(0, cand_start - 80):cand_start],
-                            raw_line[next_end:next_end + 80],
+                            raw_line[max(0, _s_pl - 80):_s_pl],
+                            raw_line[_e_pl:_e_pl + 80],
                         ):
-                            break
-                        pos = next_end
-                for m_k in cls._PROSE_KIN_RE.finditer(raw_line):
-                    _s_k, _e_k = m_k.start("name"), m_k.end("name")
-                    _register_prose_match(
-                        m_k.group("name"),
-                        None,
-                        raw_line[max(0, _s_k - 80):_s_k],
-                        raw_line[_e_k:_e_k + 80],
-                    )
-                for m_is in cls._PROSE_ISIMLI_RE.finditer(raw_line):
-                    _s_is, _e_is = m_is.start("name"), m_is.end("name")
-                    _register_prose_match(
-                        m_is.group("name"),
-                        None,
-                        raw_line[max(0, _s_is - 80):_s_is],
-                        raw_line[_e_is:_e_is + 80],
-                    )
+                            continue
+                        pos = _e_pl
+                        line_len = len(raw_line)
+                        while pos < line_len:
+                            m_suf = cls._PLURAL_SUF_RE.match(raw_line, pos)
+                            if m_suf and m_suf.end() > pos:
+                                pos = m_suf.end()
+                            m_sep = cls._PLURAL_SEP_RE.match(raw_line, pos)
+                            if not m_sep:
+                                break
+                            cand_start = m_sep.end()
+                            m_next = cls._PLURAL_NEXT_RE.match(raw_line, cand_start)
+                            if not m_next:
+                                break
+                            next_end = m_next.end("name")
+                            if not _register_prose_match(
+                                m_next.group("name"),
+                                pl_role,
+                                raw_line[max(0, cand_start - 80):cand_start],
+                                raw_line[next_end:next_end + 80],
+                            ):
+                                break
+                            pos = next_end
+                    for m_k in cls._PROSE_KIN_RE.finditer(raw_line):
+                        _s_k, _e_k = m_k.start("name"), m_k.end("name")
+                        _register_prose_match(
+                            m_k.group("name"),
+                            None,
+                            raw_line[max(0, _s_k - 80):_s_k],
+                            raw_line[_e_k:_e_k + 80],
+                        )
+                    for m_is in cls._PROSE_ISIMLI_RE.finditer(raw_line):
+                        _s_is, _e_is = m_is.start("name"), m_is.end("name")
+                        _register_prose_match(
+                            m_is.group("name"),
+                            None,
+                            raw_line[max(0, _s_is - 80):_s_is],
+                            raw_line[_e_is:_e_is + 80],
+                        )
                 for m_j in cls._JUDICIAL_PROSE_RE.finditer(raw_line):
                     j_role = MaskRegistry.normalize_person_role(m_j.group("role"), include_judicial_headers=False)
                     j_after = m_j.group("after") or ""
@@ -4767,70 +4937,72 @@ class UyapRedactor:
                     )
 
             # C. TCKN'ye bitişik ad ("Ahmet Yılmaz (T.C. Kimlik No: ...)")
-            for m_c in cls._TCKN_ANCHOR_RE.finditer(raw_line):
-                p_off = max(0, m_c.start() - 120)
-                prefix = raw_line[p_off:m_c.start()]
-                m_pre = re.search(
-                    r'(?P<name>' + cls._CAP_TOK_RE_STR + r'(?:[ \t]+' + cls._CAP_TOK_RE_STR + r'){1,4})[ \t]*$',
-                    prefix,
-                )
-                if not m_pre:
-                    continue
-                cand_c = m_pre.group("name")
-                abs_start = p_off + m_pre.start("name")
-                before_c = raw_line[max(0, abs_start - 80):abs_start]
-                cand_c, c_role = cls._strip_leading_descriptors(cand_c, None)
-                tckn_raw = m_c.group("tckn") or ""
-                tckn_digits = re.sub(r'\D', '', _ocr_digits(tckn_raw))
-                tckn_val = tckn_digits if len(tckn_digits) >= 9 else None
-                if _valid_person(cand_c, before_c=before_c, after_c=raw_line[m_c.start():m_c.start() + 80], allow_short_last=True):
-                    registry.add_person(cand_c, c_role, strong=True, tckn=tckn_val)
+            if not judicial_only:
+                for m_c in cls._TCKN_ANCHOR_RE.finditer(raw_line):
+                    p_off = max(0, m_c.start() - 120)
+                    prefix = raw_line[p_off:m_c.start()]
+                    m_pre = re.search(
+                        r'(?P<name>' + cls._CAP_TOK_RE_STR + r'(?:[ \t]+' + cls._CAP_TOK_RE_STR + r'){1,4})[ \t]*$',
+                        prefix,
+                    )
+                    if not m_pre:
+                        continue
+                    cand_c = m_pre.group("name")
+                    abs_start = p_off + m_pre.start("name")
+                    before_c = raw_line[max(0, abs_start - 80):abs_start]
+                    cand_c, c_role = cls._strip_leading_descriptors(cand_c, None)
+                    tckn_raw = m_c.group("tckn") or ""
+                    tckn_digits = re.sub(r'\D', '', _ocr_digits(tckn_raw))
+                    tckn_val = tckn_digits if len(tckn_digits) >= 9 else None
+                    if _valid_person(cand_c, before_c=before_c, after_c=raw_line[m_c.start():m_c.start() + 80], allow_short_last=True):
+                        registry.add_person(cand_c, c_role, strong=True, tckn=tckn_val)
 
             # D. Kimlik tablosu: Adı Soyadı / Adı + Soyadı
-            has_official_near = bool(cls._NON_JUDICIAL_OFFICIAL_LINE_RE.search("\n".join(lines[max(0, i - 2):i + 1])))
-            m_dfull = cls._ID_FULL_RE.match(raw_line)
-            if m_dfull and not has_official_near:
-                role_d = cls._find_role_above(lines, i, include_judicial_headers=jctx())
-                is_jud_d = role_d in MaskRegistry.JUDICIAL_ROLES
-                rest_d = cls._strip_leading_judicial_titles(m_dfull.group("rest")) if is_jud_d else m_dfull.group("rest")
-                cand_d, after_d = cls._extract_name_from_segment(rest_d)
-                cand_d, _ = cls._strip_leading_descriptors(cand_d, strip_judicial=is_jud_d)
-                after_d = cls._extend_after_ctx(lines, i, after_d)
-                if role_d != "__OFFICIAL__" and _valid_person(cand_d, after_c=after_d, allow_judicial=is_jud_d):
-                    registry.add_person(cand_d, role_d, strong=True)
+            if not judicial_only:
+                has_official_near = bool(cls._NON_JUDICIAL_OFFICIAL_LINE_RE.search("\n".join(lines[max(0, i - 2):i + 1])))
+                m_dfull = cls._ID_FULL_RE.match(raw_line)
+                if m_dfull and not has_official_near:
+                    role_d = cls._find_role_above(lines, i, include_judicial_headers=jctx())
+                    is_jud_d = role_d in MaskRegistry.JUDICIAL_ROLES
+                    rest_d = cls._strip_leading_judicial_titles(m_dfull.group("rest")) if is_jud_d else m_dfull.group("rest")
+                    cand_d, after_d = cls._extract_name_from_segment(rest_d)
+                    cand_d, _ = cls._strip_leading_descriptors(cand_d, strip_judicial=is_jud_d)
+                    after_d = cls._extend_after_ctx(lines, i, after_d)
+                    if role_d != "__OFFICIAL__" and _valid_person(cand_d, after_c=after_d, allow_judicial=is_jud_d):
+                        registry.add_person(cand_d, role_d, strong=True)
 
-            m_dsame = cls._ID_SAME_LINE_SPLIT_RE.search(raw_line)
-            if m_dsame and not has_official_near:
-                role_d = cls._find_role_above(lines, i, include_judicial_headers=jctx())
-                is_jud_d = role_d in MaskRegistry.JUDICIAL_ROLES
-                cand_d = f"{m_dsame.group('fn')} {m_dsame.group('ln')}"
-                cand_d, _ = cls._strip_leading_descriptors(cand_d, strip_judicial=is_jud_d)
-                if role_d != "__OFFICIAL__" and _valid_person(cand_d, allow_judicial=is_jud_d):
-                    registry.add_person(cand_d, role_d, strong=True)
+                m_dsame = cls._ID_SAME_LINE_SPLIT_RE.search(raw_line)
+                if m_dsame and not has_official_near:
+                    role_d = cls._find_role_above(lines, i, include_judicial_headers=jctx())
+                    is_jud_d = role_d in MaskRegistry.JUDICIAL_ROLES
+                    cand_d = f"{m_dsame.group('fn')} {m_dsame.group('ln')}"
+                    cand_d, _ = cls._strip_leading_descriptors(cand_d, strip_judicial=is_jud_d)
+                    if role_d != "__OFFICIAL__" and _valid_person(cand_d, allow_judicial=is_jud_d):
+                        registry.add_person(cand_d, role_d, strong=True)
 
-            m_dfirst = cls._ID_FIRST_RE.match(raw_line)
-            if m_dfirst:
-                fn_cand, _ = cls._extract_name_from_segment(m_dfirst.group("rest"))
-                if fn_cand:
-                    for j in range(i + 1, min(len(lines), i + 3)):
-                        if not lines[j].strip():
-                            continue
-                        if cls._ID_FIRST_RE.match(lines[j]):
-                            break
-                        m_dlast = cls._ID_LAST_RE.match(lines[j])
-                        if m_dlast:
-                            ln_cand, after_ln = cls._extract_name_from_segment(m_dlast.group("rest"))
-                            near_off = bool(cls._NON_JUDICIAL_OFFICIAL_LINE_RE.search("\n".join(lines[max(0, i - 2):j + 1])))
-                            role_d = cls._find_role_above(lines, i, include_judicial_headers=jctx())
-                            is_jud_d = role_d in MaskRegistry.JUDICIAL_ROLES
-                            combined, _ = cls._strip_leading_descriptors(f"{fn_cand} {ln_cand}".strip(), strip_judicial=is_jud_d)
-                            after_ln = cls._extend_after_ctx(lines, j, after_ln)
-                            if not near_off and role_d != "__OFFICIAL__" and _valid_person(combined, after_c=after_ln, allow_judicial=is_jud_d):
-                                registry.add_person(combined, role_d, strong=True)
-                            break
+                m_dfirst = cls._ID_FIRST_RE.match(raw_line)
+                if m_dfirst:
+                    fn_cand, _ = cls._extract_name_from_segment(m_dfirst.group("rest"))
+                    if fn_cand:
+                        for j in range(i + 1, min(len(lines), i + 3)):
+                            if not lines[j].strip():
+                                continue
+                            if cls._ID_FIRST_RE.match(lines[j]):
+                                break
+                            m_dlast = cls._ID_LAST_RE.match(lines[j])
+                            if m_dlast:
+                                ln_cand, after_ln = cls._extract_name_from_segment(m_dlast.group("rest"))
+                                near_off = bool(cls._NON_JUDICIAL_OFFICIAL_LINE_RE.search("\n".join(lines[max(0, i - 2):j + 1])))
+                                role_d = cls._find_role_above(lines, i, include_judicial_headers=jctx())
+                                is_jud_d = role_d in MaskRegistry.JUDICIAL_ROLES
+                                combined, _ = cls._strip_leading_descriptors(f"{fn_cand} {ln_cand}".strip(), strip_judicial=is_jud_d)
+                                after_ln = cls._extend_after_ctx(lines, j, after_ln)
+                                if not near_off and role_d != "__OFFICIAL__" and _valid_person(combined, after_c=after_ln, allow_judicial=is_jud_d):
+                                    registry.add_person(combined, role_d, strong=True)
+                                break
 
             # E. Nüfus kayıt örneği dikey satır yapısı: "Kendisi / Eşi / Oğlu / Kızı" -> "<11 haneli TCKN>" -> "<ADI>" -> "<SOYADI>"
-            if i + 3 < len(lines) and _fold_tr(stripped) in {"kendisi", "esi", "oglu", "kizi"}:
+            if not judicial_only and i + 3 < len(lines) and _fold_tr(stripped) in {"kendisi", "esi", "oglu", "kizi"}:
                 tckn_ln = re.sub(r'\D', '', _ocr_digits(lines[i + 1].strip()))
                 if len(tckn_ln) == 11 or lines[i + 1].strip().startswith("[TCKN_"):
                     fn_e, _ = cls._extract_name_from_segment(lines[i + 2].strip())
@@ -4847,6 +5019,7 @@ class UyapRedactor:
             sig_role = MaskRegistry.normalize_person_role(sig_clean, include_judicial_headers=allow_sig_jud)
             if (
                 sig_role and sig_role != "KİŞİ"
+                and (not judicial_only or sig_role in MaskRegistry.JUDICIAL_ROLES)
                 and not any(w in _fold_tr(sig_clean) for w in ("vekil", "mudafi", "bilirkisi"))
                 and i + 1 < len(lines)
                 and _fold_tr(cls._find_role_above(lines, i + 1, include_judicial_headers=jctx()) or "") == _fold_tr(sig_role)
@@ -5055,9 +5228,28 @@ class UyapRedactor:
         OCR kaynaklı bozuk kelime ile kayıtlı kanonik ad/soyad belirteci arasındaki
         (ocr_disi_duzenleme, ocr_harf_kaymasi) maliyetini döndürür; eşik dışındaysa None.
         """
-        cf = _fold_tr(cand_raw)
+        return cls._ocr_token_distance_cf(_fold_tr(cand_raw), target_fold)
+
+    @classmethod
+    def _ocr_token_distance_cf(cls, cf: str, target_fold: str) -> Optional[Tuple[int, int]]:
+        """Önceden katlanmış aday belirteçle _ocr_token_distance (sonuçlar önbelleklenir)."""
         if cf == target_fold:
             return (0, 0)
+        key = (cf, target_fold)
+        cache = cls._OCR_TOKDIST_CACHE
+        if key in cache:
+            return cache[key]
+        res = cls._ocr_token_distance_folded(cf, target_fold)
+        if len(cache) > 500_000:
+            cache.clear()
+        cache[key] = res
+        return res
+
+    _OCR_TOKDIST_CACHE: Dict[Tuple[str, str], Optional[Tuple[int, int]]] = {}
+
+    @classmethod
+    def _ocr_token_distance_folded(cls, cf: str, target_fold: str) -> Optional[Tuple[int, int]]:
+        """_ocr_token_distance'ın katlanmış (fold) girdilerle saf hesaplaması (önbelleklenir)."""
         if len(target_fold) <= 2:
             return None
         if abs(len(cf) - len(target_fold)) > 2:
@@ -5138,6 +5330,16 @@ class UyapRedactor:
             return [(0, len(text))]
         return []
 
+    _FUZZY_TOK_RE = re.compile(
+        r"(?<![A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû0-9])"
+        r"(?:[A-ZÇĞİÖŞÜÂÎÛ][A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû0-9\[]*|1[a-zçğıöşü]{2,})"
+        r"(?:'[A-Za-zÇĞİÖŞÜçğıöşü]+)?"
+    )
+    _FUZZY_GAP_RE = re.compile(r'^(?:[ \t]+|[ \t]*\r?\n[ \t]*)$')
+    _FUZZY_ADRES_PROT_RE = re.compile(r'\[ADRES_\d+\][ \t]+\([^)\r\n]+\)')
+    _FUZZY_URL_PROT_RE = re.compile(r'https?://\S+|\S+@\S+')
+    _FUZZY_AFTER_WORD_RE = re.compile(r'^[ \t]+([A-Za-zÇĞİÖŞÜçğıöşü]+)')
+
     @classmethod
     def _redact_ocr_fuzzy_names(
         cls,
@@ -5154,10 +5356,12 @@ class UyapRedactor:
             return text, 0
 
         # Yalnızca çok belirteçli (2-4) tam ad-soyad varyantları (kısaltma/tek ad hariç)
-        variants_by_len: Dict[int, List[Tuple[Tuple[str, ...], str]]] = {}
+        variants_by_len: Dict[int, List[Tuple[Tuple[str, ...], Tuple[int, ...], str]]] = {}
         for vtoks, lab in registry._variant_to_label.items():
             if 2 <= len(vtoks) <= 4:
-                variants_by_len.setdefault(len(vtoks), []).append((vtoks, lab))
+                variants_by_len.setdefault(len(vtoks), []).append(
+                    (vtoks, tuple(len(t) for t in vtoks), lab)
+                )
         if not variants_by_len:
             return text, 0
 
@@ -5169,20 +5373,16 @@ class UyapRedactor:
                 label_to_display.setdefault(lab, disp)
 
         protected_list: List[Tuple[int, int]] = [
-            (m.start(), m.end()) for m in re.finditer(cls.MASK_ANY_RE, text)
+            (m.start(), m.end()) for m in cls._CORR_MASK_RE.finditer(text)
         ]
         protected_list.extend(
-            (m.start(), m.end()) for m in re.finditer(r'\[ADRES_\d+\][ \t]+\([^)\r\n]+\)', text)
+            (m.start(), m.end()) for m in cls._FUZZY_ADRES_PROT_RE.finditer(text)
         )
-        protected_list.extend((m.start(), m.end()) for m in re.finditer(r'https?://\S+|\S+@\S+', text))
+        protected_list.extend((m.start(), m.end()) for m in cls._FUZZY_URL_PROT_RE.finditer(text))
         protected_spans = _SpanIndex(protected_list)
 
-        tok_rx = re.compile(
-            r"(?<![A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû0-9])"
-            r"(?:[A-ZÇĞİÖŞÜÂÎÛ][A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû0-9\[]*|1[a-zçğıöşü]{2,})"
-            r"(?:'[A-Za-zÇĞİÖŞÜçğıöşü]+)?"
-        )
-        gap_rx = re.compile(r'^(?:[ \t]+|[ \t]*\r?\n[ \t]*)$')
+        tok_rx = cls._FUZZY_TOK_RE
+        gap_rx = cls._FUZZY_GAP_RE
 
         replacements: List[Tuple[int, int, str]] = []
         count = 0
@@ -5235,13 +5435,24 @@ class UyapRedactor:
 
                     best_cost: Optional[Tuple[int, int]] = None
                     best_labels: Set[str] = set()
-                    for vtoks, lab in variants_by_len[wlen]:
+                    base_lens = tuple(len(fb) for fb in folded_bases)
+                    last_wi = wlen - 1
+                    for vtoks, v_lens, lab in variants_by_len[wlen]:
+                        # Hızlı uzunluk ön filtresi (rn<->m dönüşümü ve son kelimede kesmesiz Türkçe ekler dahil)
+                        len_ok = True
+                        for wi_l in range(wlen):
+                            diff = base_lens[wi_l] - v_lens[wi_l]
+                            if diff < -2 or diff > (5 if wi_l == last_wi else 2):
+                                len_ok = False
+                                break
+                        if not len_ok:
+                            continue
                         tot_non = 0
                         tot_ocr = 0
                         ok = True
                         has_strong_tok = False
-                        for b_raw, t_fold in zip(bases, vtoks):
-                            d = cls._ocr_token_distance(b_raw, t_fold)
+                        for fb, t_fold in zip(folded_bases, vtoks):
+                            d = cls._ocr_token_distance_cf(fb, t_fold)
                             if d is None:
                                 ok = False
                                 break
@@ -5489,6 +5700,16 @@ class UyapRedactor:
         return link_rx.sub(_mask_link, text), added
 
     @classmethod
+    def _learn_accounts_and_sicils(cls, text: str, learn: MaskRegistry) -> None:
+        """Ön taramada yalnızca hesap ve sicil numaralarını öğrenmek için hafif geçiş."""
+        if not text:
+            return
+        t = cls.normalize_spaces(text)
+        t, _ = cls.redact_iban(t, registry=learn)
+        t, _ = cls.redact_account(t, registry=learn)
+        cls.redact_sicil(t, registry=learn)
+
+    @classmethod
     def redact_text(
         cls,
         text: str,
@@ -5694,6 +5915,20 @@ class UyapRedactor:
         except Exception:
             return 0.0
 
+    _CORR_MASK_RE = re.compile(r'\[(?:TCKN|TEL|SERİ_NO|MRZ|IBAN|KART|HESAP|SİCİL|ADRES|DAVACI|DAVALI|MÜŞTEKİ|ŞÜPHELİ|SANIK|TANIK|MAĞDUR|KATILAN|ALACAKLI|BORÇLU|HAKİM|SAVCI|KÂTİP|KİŞİ)_(?:\d+|GİZLENDİ)\]')
+    _CORR_ALPHA_RE = re.compile(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]')
+    _CORR_ALNUM_RE = re.compile(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû0-9]')
+    _CORR_SYM_WORD_RE = re.compile(
+        r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû][$\[\]{}<>^~|\\]|[$\[\]{}<>^~|\\][A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]'
+    )
+    _CORR_DATE_SLASH_ONE_RE = re.compile(r'(?:0[1-9]|[12]\d|3[01])1(?:0[1-9]|1[0-2])1(?:19|20)\d{2}')
+    _CORR_TOK_SPLIT_RE = re.compile(r'[:;,.()/"\'\-]+')
+    _CORR_LOWER_TR_RE = re.compile(r'[a-zçğıöşü]')
+    _CORR_DIGIT_RE = re.compile(r'\d')
+    _CORR_UNIT_OK_RE = re.compile(r'(?:m|cm|mm|km)[23]|(?:mp3|mp4|h2o|co2|b2b|b2c|p2p|4k|3d|2d|a1|a2|b1|b2|c1|c2)')
+    _CORR_WORD_RE = re.compile(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]{2,}')
+    _CORR_BAD_IG_RE = re.compile(r'(?:m|t|n|l|r|s|z|k|p|v)[iı]g$')
+
     @classmethod
     def _pdf_text_corruption_metrics(
         cls,
@@ -5709,68 +5944,79 @@ class UyapRedactor:
         norm = cls.normalize_spaces(text)
         # Mevcut maske etiketleri ([TCKN_1], [HAKİM_1] vb.) bozuk PDF karakteri sayılmaz
         if "[" in norm:
-            norm = re.sub(cls.MASK_ANY_RE, " ", norm)
+            norm = cls._CORR_MASK_RE.sub(" ", norm)
         stripped = norm.strip()
         if not stripped:
             return False if "[" in text else True, 0.0 if "[" in text else 1.0, 0
 
-        alpha_chars = len(re.findall(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]', stripped))
-        alnum_chars = len(re.findall(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû0-9]', stripped))
+        alpha_chars = len(cls._CORR_ALPHA_RE.findall(stripped))
+        alnum_chars = len(cls._CORR_ALNUM_RE.findall(stripped))
         if alpha_chars < 5:
             return True, 1.0, 0
 
         raw_tokens = stripped.split()
         fffd_cnt = stripped.count("\ufffd")
-        sym_word_hits = len(
-            re.findall(
-                r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû][$\[\]{}<>^~|\\]|[$\[\]{}<>^~|\\][A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]',
-                stripped,
-            )
-        )
+        sym_word_hits = len(cls._CORR_SYM_WORD_RE.findall(stripped))
 
         mixed_digit_letter_cnt = 0
         date_slash_one_cnt = 0
+        _date_rx = cls._CORR_DATE_SLASH_ONE_RE
+        _split_rx = cls._CORR_TOK_SPLIT_RE
+        _lower_rx = cls._CORR_LOWER_TR_RE
+        _digit_rx = cls._CORR_DIGIT_RE
+        _unit_rx = cls._CORR_UNIT_OK_RE
         for tok in raw_tokens:
+            if not _digit_rx.search(tok):
+                continue
             if tok.startswith(("http://", "https://", "www.")) or "@" in tok:
                 continue
-            if re.fullmatch(r'(?:0[1-9]|[12]\d|3[01])1(?:0[1-9]|1[0-2])1(?:19|20)\d{2}', tok.strip(".,;:()[]")):
+            if len(tok) >= 10 and _date_rx.fullmatch(tok.strip(".,;:()[]")):
                 date_slash_one_cnt += 1
                 continue
-            for sub in re.split(r'[:;,.()/"\'\-]+', tok):
+            if not _lower_rx.search(tok):
+                continue
+            for sub in _split_rx.split(tok):
                 if not sub:
                     continue
-                if re.search(r'[a-zçğıöşü]', sub) and re.search(r'\d', sub):
-                    if re.fullmatch(r'(?:m|cm|mm|km)[23]|(?:mp3|mp4|h2o|co2|b2b|b2c|p2p|4k|3d|2d|a1|a2|b1|b2|c1|c2)', _tr_lower(sub)):
+                if _lower_rx.search(sub) and _digit_rx.search(sub):
+                    if _unit_rx.fullmatch(_tr_lower(sub)):
                         continue
                     mixed_digit_letter_cnt += 1
                     break
 
-        single_toks = [
-            t for t in raw_tokens
+        single_toks_cnt = sum(
+            1 for t in raw_tokens
             if len(t) == 1 and not t.isdigit() and t not in ("-", "/", "•", "*", "—", "–", "|", ":", ".")
-        ]
-        single_ratio = len(single_toks) / max(1, len(raw_tokens))
+        )
+        single_ratio = single_toks_cnt / max(1, len(raw_tokens))
         punct_chars = sum(1 for c in stripped if not c.isalnum() and not c.isspace())
         punct_ratio = punct_chars / max(1, alnum_chars)
 
-        words = re.findall(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]{2,}', stripped)
+        words = cls._CORR_WORD_RE.findall(stripped)
         clean_hits = 0
         garbled_word_cnt = 0
+        vocab = cls._TR_TEXT_CHECK_VOCAB
+        stems5 = cls._TR_TEXT_CHECK_STEMS5
+        allowed_qwx = cls._ALLOWED_FOREIGN_QWX_WORDS
+        valid_ii = cls._VALID_TR_DOUBLE_I
+        bad_onsets = cls._BAD_TR_ONSETS
+        bad_ig_rx = cls._CORR_BAD_IG_RE
         for w in words:
             wf = _fold_tr(w)
-            in_vocab = wf in cls._TR_TEXT_CHECK_VOCAB or (len(wf) >= 5 and wf[:5] in cls._TR_TEXT_CHECK_STEMS5)
+            wlen = len(wf)
+            in_vocab = wf in vocab or (wlen >= 5 and wf[:5] in stems5)
             if in_vocab:
                 clean_hits += 1
             is_garbled = False
-            if any(ch in wf for ch in ("q", "w", "x")) and wf not in cls._ALLOWED_FOREIGN_QWX_WORDS:
+            if ("q" in wf or "w" in wf or "x" in wf) and wf not in allowed_qwx:
                 is_garbled = True
-            elif "ii" in wf and wf not in cls._VALID_TR_DOUBLE_I:
+            elif "ii" in wf and wf not in valid_ii:
                 is_garbled = True
-            elif len(wf) >= 5 and wf.startswith(cls._BAD_TR_ONSETS):
+            elif wlen >= 5 and wf.startswith(bad_onsets):
                 is_garbled = True
-            elif len(wf) >= 5 and re.search(r'(?:m|t|n|l|r|s|z|k|p|v)[iı]g$', wf) and not in_vocab:
+            elif wlen >= 5 and wf.endswith("g") and not in_vocab and bad_ig_rx.search(wf):
                 is_garbled = True
-            elif len(wf) >= 4 and not w.isupper() and not re.search(r'[aeiıoöuüâîû]', _tr_lower(w)):
+            elif wlen >= 4 and not w.isupper() and not ("a" in wf or "e" in wf or "i" in wf or "o" in wf or "u" in wf):
                 is_garbled = True
             if is_garbled:
                 garbled_word_cnt += 1
@@ -5825,17 +6071,24 @@ class UyapRedactor:
         except ImportError:
             return False, []
         try:
-            url = NSURL.fileURLWithPath_(img_path)
-            req_h = Vision.VNImageRequestHandler.alloc().initWithURL_options_(url, None)
-            req = Vision.VNRecognizeTextRequest.alloc().init()
-            req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-            req.setUsesLanguageCorrection_(True)
-            req.setRecognitionLanguages_(['tr-TR', 'en-US'])
-            succ, _ = req_h.performRequests_error_([req], None)
-            if not succ:
-                return False, []
-            lines = [r.topCandidates_(1)[0].string() for r in (req.results() or [])]
-            return True, lines
+            import objc
+            pool_ctx = objc.autorelease_pool
+        except Exception:
+            from contextlib import nullcontext
+            pool_ctx = nullcontext
+        try:
+            with pool_ctx():
+                url = NSURL.fileURLWithPath_(img_path)
+                req_h = Vision.VNImageRequestHandler.alloc().initWithURL_options_(url, None)
+                req = Vision.VNRecognizeTextRequest.alloc().init()
+                req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+                req.setUsesLanguageCorrection_(True)
+                req.setRecognitionLanguages_(['tr-TR', 'en-US'])
+                succ, _ = req_h.performRequests_error_([req], None)
+                if not succ:
+                    return False, []
+                lines = [r.topCandidates_(1)[0].string() for r in (req.results() or [])]
+                return True, lines
         except Exception:
             return False, []
 
@@ -5966,21 +6219,36 @@ class UyapRedactor:
         try:
             src_for_enhance = img_path
             if pdf_page is not None:
+                import fitz
+                import math
+                rect = getattr(pdf_page, "rect", None)
+                w_pt = max(1.0, float(rect.width)) if rect is not None else 595.0
+                h_pt = max(1.0, float(rect.height)) if rect is not None else 842.0
+                area_pt = w_pt * h_pt
+                # Normal A4 ve 300-DPI gömülü taramalar (5167x7307 ≈ 37.7 MP) için 150 DPI korunur;
+                # yalnızca >64 MP dev sayfalarda Pillow bellek/hız patlamasını önlemek için ölçek sınırlanır.
+                max_area_px = 64_000_000.0
+                scale_cap = math.sqrt(max_area_px / area_pt)
+                scale_150 = min(150.0 / 72.0, scale_cap)
                 p150 = os.path.join(tmpdir, f"{tag}_150.png")
-                pix = pdf_page.get_pixmap(dpi=150)
+                pix = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_150, scale_150))
                 pix.save(p150)
                 del pix
                 cleanup_paths.append(p150)
                 _try(p150)
 
                 if cls._is_ocr_empty_or_noise(best_lines):
-                    p300 = os.path.join(tmpdir, f"{tag}_300.png")
-                    pix3 = pdf_page.get_pixmap(dpi=300)
-                    pix3.save(p300)
-                    del pix3
-                    cleanup_paths.append(p300)
-                    src_for_enhance = p300
-                    _try(p300)
+                    scale_300 = min(300.0 / 72.0, scale_cap)
+                    if scale_300 > scale_150 * 1.05:
+                        p300 = os.path.join(tmpdir, f"{tag}_300.png")
+                        pix3 = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_300, scale_300))
+                        pix3.save(p300)
+                        del pix3
+                        cleanup_paths.append(p300)
+                        src_for_enhance = p300
+                        _try(p300)
+                    else:
+                        src_for_enhance = p150
             elif img_path:
                 _try(img_path)
 
@@ -6718,7 +6986,7 @@ class UyapRedactor:
         issues: Optional[List[Tuple[str, str]]] = None,
     ) -> List[str]:
         """
-        ZIP / EYP arşivini zip-slip, sembolik bağ, şifreli üye ve zip-bomb korumalarıyla
+        ZIP / EYP / 7Z arşivini zip-slip, sembolik bağ, şifreli üye ve zip-bomb korumalarıyla
         yalnız verilen geçici dizin (tmp_dir) altına çıkarır; çıkarılan dosya yollarını döndürür.
         """
         extracted: List[str] = []
@@ -6729,6 +6997,9 @@ class UyapRedactor:
             if issues is not None:
                 issues.append(("bozuk", ""))
             return []
+
+        if cls._is_7z_file(archive_path):
+            return cls._extract_7z_safely(archive_path, real_tmp, issues)
 
         try:
             with zipfile.ZipFile(archive_path, "r") as zf:
@@ -6840,6 +7111,112 @@ class UyapRedactor:
             return []
 
         return extracted
+
+    @classmethod
+    def _is_7z_file(cls, path: str) -> bool:
+        """Dosya imzası 7-Zip mi? (uzantıdan bağımsız; ör. '.7z.udf' olarak kaydedilmiş arşiv)"""
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(6) == cls.SEVENZIP_MAGIC
+        except OSError:
+            return False
+
+    @classmethod
+    def _extract_7z_safely(
+        cls,
+        archive_path: str,
+        real_tmp: str,
+        issues: Optional[List[Tuple[str, str]]] = None,
+    ) -> List[str]:
+        """
+        7z arşivini macOS yerleşik bsdtar (/usr/bin/tar, libarchive) ile açar (üçüncü parti paket yok).
+        Açmadan önce içerik listesinden mutlak yol / '..' / üye sayısı / toplam boyut denetlenir;
+        açtıktan sonra sembolik bağlar silinir ve hedef dışına taşan yol kabul edilmez.
+        """
+        tar_bin = "/usr/bin/tar"
+        if not os.path.isfile(tar_bin):
+            if issues is not None:
+                issues.append(("bozuk", ""))
+            return []
+
+        def _fail_kind(stderr: str) -> str:
+            low = (stderr or "").lower()
+            return "şifreli" if ("encrypt" in low or "passphrase" in low or "password" in low) else "bozuk"
+
+        try:
+            lst = subprocess.run(
+                [tar_bin, "-tvf", archive_path], capture_output=True, text=True, timeout=120
+            )
+        except Exception:
+            if issues is not None:
+                issues.append(("bozuk", ""))
+            return []
+        if lst.returncode != 0:
+            if issues is not None:
+                issues.append((_fail_kind(lst.stderr), ""))
+            return []
+
+        total_bytes = 0
+        members = 0
+        for line in lst.stdout.splitlines():
+            cols = line.split(None, 8)
+            if len(cols) < 9:
+                continue
+            members += 1
+            name = unicodedata.normalize("NFC", cols[8]).replace("\\", "/")
+            if line.startswith("l"):
+                name = name.split(" -> ", 1)[0]
+            parts = [p for p in name.split("/") if p and p != "."]
+            if name.startswith("/") or any(p == ".." for p in parts):
+                if issues is not None:
+                    issues.append(("güvensiz ad", name))
+                return []
+            try:
+                size = int(cols[4])
+            except ValueError:
+                size = 0
+            if size > cls.ARCHIVE_MAX_FILE_BYTES:
+                if issues is not None:
+                    issues.append(("çok büyük", name))
+                return []
+            total_bytes += size
+        if members > cls.ARCHIVE_MAX_MEMBERS or total_bytes > cls.ARCHIVE_MAX_TOTAL_BYTES:
+            if issues is not None:
+                issues.append(("çok büyük", ""))
+            return []
+
+        try:
+            ext_run = subprocess.run(
+                [tar_bin, "-xf", archive_path, "-C", real_tmp, "--no-same-owner", "--no-same-permissions"],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except Exception:
+            if issues is not None:
+                issues.append(("bozuk", ""))
+            return []
+        if ext_run.returncode != 0:
+            if issues is not None:
+                issues.append((_fail_kind(ext_run.stderr), ""))
+
+        extracted: List[str] = []
+        for root, dirs, files in os.walk(real_tmp):
+            for d in list(dirs):
+                dp = os.path.join(root, d)
+                if os.path.islink(dp):
+                    os.unlink(dp)
+                    dirs.remove(d)
+            for f in files:
+                fp = os.path.join(root, f)
+                if os.path.islink(fp):
+                    os.unlink(fp)
+                    continue
+                real_fp = os.path.realpath(fp)
+                if not cls._is_inside_path(real_fp, real_tmp):
+                    continue
+                extracted.append(real_fp)
+        return sorted(extracted)
 
     @classmethod
     def extract_scanned_raw(cls, file_path: str) -> str:
@@ -7398,6 +7775,7 @@ class UyapRedactor:
         mask_names: bool = True,
         mask_judicial_names: bool = True,
         ad_gorunumu: Optional[str] = None,
+        sessiz_mod: bool = True,
     ) -> Tuple[str, Dict]:
         """
         İzole temiz klasör üretimi:
@@ -7417,6 +7795,9 @@ class UyapRedactor:
         'bas_harf' (Ahmet Y. [DAVALI_2]) veya 'acik' (taraf adları açık). Verilmezse eski
         `mask_names` bayrağından türetilir (True -> 'etiket', False -> 'acik'). Hâkim/savcı/kâtip
         adları bundan bağımsızdır (`mask_judicial_names`) ve her zaman yalnızca etiketle gizlenir.
+
+        `sessiz_mod` (varsayılan açık): OCR 2 işçiyle ve macOS 'utility' önceliğinde çalışır; bilgisayar
+        daha az ısınır/fan çalışmaz, süre ~%35 uzar. Çıktı her iki modda birebir aynıdır.
         """
         if ad_gorunumu is None:
             ad_gorunumu = "etiket" if mask_names else "acik"
@@ -7520,7 +7901,7 @@ class UyapRedactor:
                     files = sorted(list(files) + pkg_pages)
                 for f in sorted(files):
                     ext = os.path.splitext(f)[1].lower()
-                    if ext in cls.ARCHIVE_EXTS:
+                    if ext in cls.ARCHIVE_EXTS or (ext == ".udf" and cls._is_7z_file(os.path.join(root, f))):
                         full_p = os.path.join(root, f)
                         if not cls._is_safe_src_path(full_p, real_src):
                             continue
@@ -7625,7 +8006,7 @@ class UyapRedactor:
             extracted_map: Dict[str, List[str]] = {}
             for full_p, rel_p, ext in archive_sources:
                 clean_rel = rel_p[len("_kaynak/"):] if rel_p.startswith("_kaynak/") else rel_p
-                arc_tag = "(EYP)" if ext == ".eyp" else "(ZIP)"
+                arc_tag = "(EYP)" if ext == ".eyp" else ("(7Z)" if ext == ".7z" or ext == ".udf" else "(ZIP)")
                 arc_dest_rel = f"{os.path.splitext(clean_rel)[0]} {arc_tag}"
                 arc_sub_tmp = os.path.realpath(tempfile.mkdtemp(prefix="arc_", dir=archive_tmp_root))
                 arc_issues: List[Tuple[str, str]] = []
@@ -7640,18 +8021,6 @@ class UyapRedactor:
                         is_eyp=(ext == ".eyp"),
                         allow_nested_zip=(ext == ".eyp"),
                     )
-
-            # 0. Klasör genelinde bilinen TCKN setini (known_tckns) topla (2 aşamalı hafıza)
-            known_tckns = cls.collect_known_tckns_from_folder(src_folder, include_archives=False)
-            for ef_path, _, _, inner_ext, _ in archive_doc_items:
-                if inner_ext in (".md", ".txt") or inner_ext in cls.TEXT_DOC_EXTS:
-                    txt = cls._extract_non_ocr_text(ef_path, inner_ext)
-                    if txt:
-                        known_tckns.update(cls.collect_known_tckns_from_text(txt))
-
-            # Tek, yalnızca bellekte tutulan etiket kaydı: tüm belgelerde aynı değer = aynı etiket
-            registry = MaskRegistry(known_tckns)
-            registry.name_display = ad_gorunumu
 
             # 1. Mevcut Markdown ve Metin Belgelerini Topla (determinizm için sıralı)
             md_files = []
@@ -7795,6 +8164,8 @@ class UyapRedactor:
                                 path_map[unicodedata.normalize("NFC", rel_p.replace("\\", "/"))] = out_rel
                         target_dest_md = os.path.join(dest_folder, out_rel)
 
+                        if ext == ".udf" and cls._is_7z_file(full_p):
+                            continue  # 7z imzalı '.udf' arşiv olarak 0a adımında açılır
                         if ext in cls.TEXT_DOC_EXTS:
                             if not _udf_has_derivative(full_p, clean_rel, target_dest_md, check_clean_src=check_clean_src):
                                 items.append((full_p, base_rel, target_dest_md, ext))
@@ -7807,53 +8178,140 @@ class UyapRedactor:
 
             pre_text_files = _collect_step2_files(cls.TEXT_DOC_EXTS, check_clean_src=True)
 
+            # 0 & 1a. Tek-okuma önbelleği + paralel metin çıkarımı (TCKN + hesap/sicil + kişi keşfi)
+            if sessiz_mod:
+                max_io_workers = 2
+                max_ocr_workers = 2
+            else:
+                max_io_workers = max(2, min(8, os.cpu_count() or 4))
+                max_ocr_workers = max(2, min(4, os.cpu_count() or 2))
+
+            raw_text_cache: Dict[str, str] = {}
+            raw_text_bytes = 0
+            known_tckns: Set[str] = set()
+
+            text_read_jobs: List[Tuple[str, str]] = []
+            for fp in md_files:
+                text_read_jobs.append((fp, os.path.splitext(fp)[1].lower()))
+            for doc_path, _, _, doc_ext in pre_text_files:
+                text_read_jobs.append((doc_path, doc_ext))
+            for ef_path, _, _, inner_ext, _ in archive_doc_items:
+                if inner_ext in (".md", ".txt") or inner_ext in cls.TEXT_DOC_EXTS:
+                    text_read_jobs.append((ef_path, inner_ext))
+
+            def _read_text_job(item: Tuple[str, str]) -> Tuple[str, str]:
+                fp_i, ext_i = item
+                try:
+                    return fp_i, cls._extract_non_ocr_text(fp_i, ext_i)
+                except Exception:
+                    return fp_i, ""
+
+            if len(text_read_jobs) >= 4:
+                with ThreadPoolExecutor(max_workers=max_io_workers) as io_pool:
+                    read_results = list(io_pool.map(_read_text_job, text_read_jobs))
+            else:
+                read_results = [_read_text_job(it) for it in text_read_jobs]
+
+            for fp_i, txt_i in read_results:
+                if not txt_i:
+                    continue
+                known_tckns.update(cls.collect_known_tckns_from_text(txt_i))
+                tb = len(txt_i.encode("utf-8"))
+                if raw_text_bytes + tb <= cls.RAW_TEXT_CACHE_MAX_BYTES:
+                    raw_text_cache[fp_i] = txt_i
+                    raw_text_bytes += tb
+
+            meta_raw_cache: Dict[str, str] = {}
+            for meta_name in cls.META_JSON_NAMES:
+                meta_src = os.path.join(src_folder, meta_name)
+                if os.path.isfile(meta_src) and cls._is_safe_src_path(meta_src, real_src):
+                    try:
+                        with open(meta_src, "r", encoding="utf-8", errors="replace") as mf:
+                            meta_raw = mf.read()
+                        meta_raw_cache[meta_name] = meta_raw
+                        if meta_raw:
+                            known_tckns.update(cls.collect_known_tckns_from_text(meta_raw))
+                    except Exception:
+                        pass
+
+            # '(Maskelenmis AI)' kendi üzerine yeniden çalıştırıldığında orijinal kardeş klasörden TCKN zenginleştir
+            if norm_src.rstrip(os.sep).endswith("(Maskelenmis AI)"):
+                orig_cand = re.sub(r'\s*\(Maskelenmis AI\)\s*$', '', norm_src.rstrip(os.sep))
+                if os.path.isdir(orig_cand):
+                    known_tckns.update(cls.collect_known_tckns_from_folder(orig_cand, include_archives=False))
+
+            # Tek, yalnızca bellekte tutulan etiket kaydı: tüm belgelerde aynı değer = aynı etiket
+            registry = MaskRegistry(known_tckns)
+            registry.name_display = ad_gorunumu
+
             # 1a. Ön tarama (yalnızca bellekte): bağlamıyla tespit edilen hesap/sicil numaralarını öğren
             # ve yargı/taraf kişi ad-soyad maskelemesi açıksa belgelerle manifest JSON'lardan kişileri keşfet.
             need_person_prescan = bool(mask_names or mask_judicial_names)
+            judicial_only = (not mask_names) and bool(mask_judicial_names)
+            max_ocr_procs = 2 if sessiz_mod else max(2, min(6, os.cpu_count() or 4))
+
+            def _ocr_methods_mocked() -> bool:
+                return any(
+                    hasattr(fn, "assert_called")
+                    for fn in (
+                        cls._vision_ocr_image,
+                        cls._read_scanned_raw_cached,
+                        cls.extract_pdf_raw,
+                        cls.extract_image_raw,
+                    )
+                )
             learn = MaskRegistry(known_tckns)
             prescan_texts: List[str] = []
             ocr_raw_cache: Dict[str, str] = {}
             ocr_raw_bytes = 0
             for file_path in md_files:
                 try:
-                    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                        raw_md = f.read()
-                    cls.redact_text(raw_md, known_tckns=known_tckns, registry=learn)
+                    raw_md = raw_text_cache.get(file_path)
+                    if raw_md is None:
+                        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                            raw_md = f.read()
+                    cls._learn_accounts_and_sicils(raw_md, learn)
                     if need_person_prescan:
-                        prescan_texts.append(raw_md)
-                        cls.collect_persons_from_text(raw_md, registry)
+                        if not judicial_only:
+                            prescan_texts.append(raw_md)
+                        cls.collect_persons_from_text(raw_md, registry, judicial_only=judicial_only)
                 except Exception:
                     pass
             for doc_path, _, _, doc_ext in pre_text_files:
                 try:
-                    raw_doc = cls._extract_non_ocr_text(doc_path, doc_ext)
+                    raw_doc = raw_text_cache.get(doc_path)
+                    if raw_doc is None:
+                        raw_doc = cls._extract_non_ocr_text(doc_path, doc_ext)
                     if raw_doc:
-                        cls.redact_text(raw_doc, known_tckns=known_tckns, registry=learn)
+                        cls._learn_accounts_and_sicils(raw_doc, learn)
                         if need_person_prescan:
-                            prescan_texts.append(raw_doc)
-                            cls.collect_persons_from_text(raw_doc, registry)
+                            if not judicial_only:
+                                prescan_texts.append(raw_doc)
+                            cls.collect_persons_from_text(raw_doc, registry, judicial_only=judicial_only)
                 except Exception:
                     pass
             for ef_path, _, _, inner_ext, _ in archive_doc_items:
                 if inner_ext in (".md", ".txt") or inner_ext in cls.TEXT_DOC_EXTS:
                     try:
-                        raw_arc = cls._extract_non_ocr_text(ef_path, inner_ext)
+                        raw_arc = raw_text_cache.get(ef_path)
+                        if raw_arc is None:
+                            raw_arc = cls._extract_non_ocr_text(ef_path, inner_ext)
                         if raw_arc:
-                            cls.redact_text(raw_arc, known_tckns=known_tckns, registry=learn)
+                            cls._learn_accounts_and_sicils(raw_arc, learn)
                             if need_person_prescan:
-                                prescan_texts.append(raw_arc)
-                                cls.collect_persons_from_text(raw_arc, registry)
+                                if not judicial_only:
+                                    prescan_texts.append(raw_arc)
+                                cls.collect_persons_from_text(raw_arc, registry, judicial_only=judicial_only)
                     except Exception:
                         pass
             if need_person_prescan:
                 import json
                 for meta_name in cls.META_JSON_NAMES:
-                    meta_src = os.path.join(src_folder, meta_name)
-                    if os.path.isfile(meta_src) and cls._is_safe_src_path(meta_src, real_src):
+                    meta_raw = meta_raw_cache.get(meta_name)
+                    if meta_raw is not None:
                         try:
-                            with open(meta_src, "r", encoding="utf-8", errors="replace") as mf:
-                                meta_raw = mf.read()
-                            prescan_texts.append(meta_raw)
+                            if not judicial_only:
+                                prescan_texts.append(meta_raw)
                             meta_data = json.loads(meta_raw)
                             cls.collect_persons_from_json(meta_data, registry)
                         except Exception:
@@ -7874,44 +8332,125 @@ class UyapRedactor:
 
                 weak_ocr_acc: Dict = {}
                 ocr_prescan_total = len(ocr_prescan_targets)
-                for ocr_idx, (ocr_p, cache_rel) in enumerate(ocr_prescan_targets, 1):
-                    if progress_cb:
-                        progress_cb(
-                            "sync",
-                            f"Ön tarama (OCR): {ocr_idx}/{ocr_prescan_total} belge taranıyor",
-                            grand_stats,
-                        )
-                    raw_cache_path = os.path.join(ocr_cache_dir, cache_rel) if ocr_cache_dir else None
+
+                def _run_ocr_prescan_item(target: Tuple[str, Optional[str]]) -> Optional[str]:
+                    ocr_p_i, raw_cache_path_i = target
                     try:
-                        raw_ocr = cls._read_scanned_raw_cached(ocr_p, raw_cache_path=raw_cache_path)
+                        return cls._read_scanned_raw_cached(ocr_p_i, raw_cache_path=raw_cache_path_i)
                     except Exception:
+                        return None
+
+                ocr_prescan_args: List[Tuple[str, Optional[str]]] = [
+                    (ocr_p_i, os.path.join(ocr_cache_dir, cache_rel_i) if ocr_cache_dir else None)
+                    for ocr_p_i, cache_rel_i in ocr_prescan_targets
+                ]
+
+                prescan_results: List[Optional[str]] = [None] * ocr_prescan_total
+                if ocr_prescan_total >= 2:
+                    def _size_key(idx_i: int) -> int:
+                        try:
+                            return os.path.getsize(ocr_prescan_args[idx_i][0])
+                        except OSError:
+                            return 0
+
+                    submit_order = sorted(range(ocr_prescan_total), key=_size_key, reverse=True)
+                    used_proc_pool = False
+                    if ocr_prescan_total >= 8 and not _ocr_methods_mocked():
+                        # Bayt bayt aynı kopyalar (aynı evrakın farklı klasörlerdeki kopyaları) yalnızca
+                        # bir kez OCR'lanır; Vision aynı girdiye aynı çıktıyı verir, sonuç her kopyaya aynen atanır.
+                        dup_groups = (
+                            cls._group_identical_files([a[0] for a in ocr_prescan_args], max_io_workers)
+                            if not ocr_cache_dir
+                            else {i: [i] for i in range(ocr_prescan_total)}
+                        )
+                        try:
+                            with ProcessPoolExecutor(
+                                max_workers=max_ocr_procs, initializer=_ocr_worker_init, initargs=(sessiz_mod,)
+                            ) as proc_pool:
+                                fut_to_idx = {
+                                    proc_pool.submit(_ocr_prescan_worker, ocr_prescan_args[idx_i]): idx_i
+                                    for idx_i in submit_order
+                                    if idx_i in dup_groups
+                                }
+                                done_cnt = 0
+                                for fut in as_completed(fut_to_idx):
+                                    idx_i = fut_to_idx[fut]
+                                    res_i = fut.result()
+                                    for same_i in dup_groups[idx_i]:
+                                        prescan_results[same_i] = cls._rebase_ocr_header(
+                                            res_i, ocr_prescan_args[idx_i][0], ocr_prescan_args[same_i][0]
+                                        )
+                                    done_cnt += len(dup_groups[idx_i])
+                                    if progress_cb:
+                                        progress_cb(
+                                            "sync",
+                                            f"Ön tarama (OCR): {done_cnt}/{ocr_prescan_total} belge taranıyor",
+                                            grand_stats,
+                                        )
+                            used_proc_pool = True
+                        except Exception:
+                            used_proc_pool = False
+
+                    if not used_proc_pool:
+                        with ThreadPoolExecutor(max_workers=max_ocr_workers) as ocr_pool:
+                            fut_to_idx = {
+                                ocr_pool.submit(_run_ocr_prescan_item, ocr_prescan_args[idx_i]): idx_i
+                                for idx_i in submit_order
+                            }
+                            done_cnt = 0
+                            for fut in as_completed(fut_to_idx):
+                                idx_i = fut_to_idx[fut]
+                                prescan_results[idx_i] = fut.result()
+                                done_cnt += 1
+                                if progress_cb:
+                                    progress_cb(
+                                        "sync",
+                                        f"Ön tarama (OCR): {done_cnt}/{ocr_prescan_total} belge taranıyor",
+                                        grand_stats,
+                                    )
+                else:
+                    for ocr_idx, arg_i in enumerate(ocr_prescan_args):
+                        if progress_cb:
+                            progress_cb(
+                                "sync",
+                                f"Ön tarama (OCR): {ocr_idx + 1}/{ocr_prescan_total} belge taranıyor",
+                                grand_stats,
+                            )
+                        prescan_results[ocr_idx] = _run_ocr_prescan_item(arg_i)
+
+                for (ocr_p, _cache_rel), raw_ocr in zip(ocr_prescan_targets, prescan_results):
+                    if raw_ocr is None:
                         continue
                     raw_bytes = len(raw_ocr.encode("utf-8")) if raw_ocr else 0
                     if ocr_raw_bytes + raw_bytes <= cls.OCR_PRESCAN_MAX_MEM_BYTES:
                         ocr_raw_cache[ocr_p] = raw_ocr
                         ocr_raw_bytes += raw_bytes
-                        if raw_ocr:
+                        if raw_ocr and not judicial_only:
                             prescan_texts.append(raw_ocr)
-                    elif raw_ocr:
+                    elif raw_ocr and not judicial_only:
                         corp_snippet = cls._extract_corp_probe_lines(raw_ocr)
                         if corp_snippet:
                             prescan_texts.append(corp_snippet)
                     if raw_ocr:
                         try:
-                            cls.redact_text(raw_ocr, known_tckns=known_tckns, registry=learn)
+                            cls._learn_accounts_and_sicils(raw_ocr, learn)
                             cls.collect_persons_from_text(
-                                raw_ocr, registry, ocr=True, weak_ocr_acc=weak_ocr_acc
+                                raw_ocr,
+                                registry,
+                                ocr=True,
+                                weak_ocr_acc=weak_ocr_acc,
+                                judicial_only=judicial_only,
                             )
                         except Exception:
                             pass
 
                 cls._finalize_ocr_weak_persons(weak_ocr_acc, registry)
-                cls._prune_corp_candidates(prescan_texts, registry)
-                prescan_texts.clear()
                 if not mask_names and mask_judicial_names:
                     registry.keep_only_roles(MaskRegistry.JUDICIAL_ROLES)
                 elif mask_names and not mask_judicial_names:
                     registry.remove_roles(MaskRegistry.JUDICIAL_ROLES)
+                cls._prune_corp_candidates(prescan_texts, registry)
+                prescan_texts.clear()
                 registry.freeze_persons()
             registry.seed("hesap", learn.known_values("hesap", min_len=7))
             registry.seed("sicil", learn.known_values("sicil", min_len=5))
@@ -7924,8 +8463,10 @@ class UyapRedactor:
                 os.makedirs(os.path.dirname(dest_path), exist_ok=True)
 
                 try:
-                    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                        content = f.read()
+                    content = raw_text_cache.pop(file_path, None)
+                    if content is None:
+                        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                            content = f.read()
 
                     redacted_text, stats = cls.redact_text(content, known_tckns=known_tckns, registry=registry)
                     _add(stats)
@@ -7948,150 +8489,224 @@ class UyapRedactor:
 
             grand_stats["total_work"] = len(md_files) + len(scanned_files) + len(archive_doc_items)
 
-            ocr_converted_list = []
-            for full_p, base_rel, target_dest_md, ext in scanned_files:
-                rel_p = os.path.relpath(full_p, src_folder)
-                masked_base_rel = _masked_rel_path(base_rel)
-                try:
-                    if ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(full_p):
+            # Önbellekte olmayan OCR dosyalarını (örn. kişi maskelemesi kapalıysa) paralel oku
+            uncached_ocr_jobs: List[Tuple[str, str]] = []
+            for full_p, base_rel, _tmd, ext in scanned_files:
+                if ext in cls.OCR_DOC_EXTS and full_p not in ocr_raw_cache:
+                    if not (ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(full_p)):
+                        uncached_ocr_jobs.append((full_p, base_rel))
+            for ef_path, disp_rel, _ut, inner_ext, _sd in archive_doc_items:
+                if inner_ext in cls.OCR_DOC_EXTS and ef_path not in ocr_raw_cache:
+                    if not (inner_ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(ef_path)):
+                        uncached_ocr_jobs.append((ef_path, disp_rel))
+
+            step2_ocr_pool = None
+            step2_ocr_futs: Dict[str, object] = {}
+            step2_rep_of: Dict[str, str] = {}  # kopya yolu -> OCR'ı yapılan temsilci yol
+            if len(uncached_ocr_jobs) >= 2:
+                def _step2_size(item: Tuple[str, str]) -> int:
+                    try:
+                        return os.path.getsize(item[0])
+                    except OSError:
+                        return 0
+
+                sorted_jobs = sorted(uncached_ocr_jobs, key=_step2_size, reverse=True)
+                if len(uncached_ocr_jobs) >= 8 and not _ocr_methods_mocked():
+                    try:
+                        s2_groups = (
+                            cls._group_identical_files([j[0] for j in sorted_jobs], max_io_workers)
+                            if not ocr_cache_dir
+                            else {i: [i] for i in range(len(sorted_jobs))}
+                        )
+                        step2_ocr_pool = ProcessPoolExecutor(
+                            max_workers=max_ocr_procs, initializer=_ocr_worker_init, initargs=(sessiz_mod,)
+                        )
+                        for rep_i, members in s2_groups.items():
+                            p_i, rel_i = sorted_jobs[rep_i]
+                            rc_i = os.path.join(ocr_cache_dir, rel_i) if ocr_cache_dir else None
+                            fut_i = step2_ocr_pool.submit(_ocr_prescan_worker, (p_i, rc_i))
+                            for m_i in members:
+                                step2_ocr_futs[sorted_jobs[m_i][0]] = fut_i
+                                step2_rep_of[sorted_jobs[m_i][0]] = p_i
+                    except Exception:
+                        if step2_ocr_pool is not None:
+                            step2_ocr_pool.shutdown(wait=False)
+                            step2_ocr_pool = None
+                        step2_ocr_futs.clear()
+                        step2_rep_of.clear()
+                if step2_ocr_pool is None:
+                    step2_ocr_pool = ThreadPoolExecutor(max_workers=max_ocr_workers)
+
+                    def _step2_read_ocr(p_i: str, rel_i: str) -> str:
+                        rc_i = os.path.join(ocr_cache_dir, rel_i) if ocr_cache_dir else None
+                        return cls._read_scanned_raw_cached(p_i, raw_cache_path=rc_i)
+
+                    for p_i, rel_i in sorted_jobs:
+                        step2_ocr_futs[p_i] = step2_ocr_pool.submit(_step2_read_ocr, p_i, rel_i)
+
+            try:
+                ocr_converted_list = []
+                for full_p, base_rel, target_dest_md, ext in scanned_files:
+                    rel_p = os.path.relpath(full_p, src_folder)
+                    masked_base_rel = _masked_rel_path(base_rel)
+                    try:
+                        if ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(full_p):
+                            grand_stats["processed_items"] += 1
+                            grand_stats["small_images_skipped"] += 1
+                            continue
+                        if ext in cls.TEXT_DOC_EXTS:
+                            raw = raw_text_cache.pop(full_p, None)
+                            if raw is None:
+                                raw = cls._extract_non_ocr_text(full_p, ext)
+                            if raw:
+                                red_text, p_stats = cls.redact_text(raw, known_tckns=known_tckns, registry=registry)
+                            else:
+                                red_text, p_stats = "", cls._empty_stats()
+                        else:
+                            raw_cache_path = os.path.join(ocr_cache_dir, base_rel) if ocr_cache_dir else None
+                            cached_raw = ocr_raw_cache.pop(full_p, None)
+                            if cached_raw is None and full_p in step2_ocr_futs:
+                                cached_raw = cls._rebase_ocr_header(
+                                    step2_ocr_futs.pop(full_p).result(), step2_rep_of.get(full_p, full_p), full_p
+                                )
+                            red_text, p_stats = cls.extract_and_redact_scanned_file(
+                                full_p,
+                                known_tckns=known_tckns,
+                                registry=registry,
+                                raw_cache_path=raw_cache_path,
+                                raw_override=cached_raw,
+                            )
                         grand_stats["processed_items"] += 1
-                        grand_stats["small_images_skipped"] += 1
-                        continue
-                    if ext in cls.TEXT_DOC_EXTS:
-                        raw = cls._extract_non_ocr_text(full_p, ext)
-                        if raw:
-                            red_text, p_stats = cls.redact_text(raw, known_tckns=known_tckns, registry=registry)
-                        else:
-                            red_text, p_stats = "", cls._empty_stats()
-                    else:
-                        raw_cache_path = os.path.join(ocr_cache_dir, base_rel) if ocr_cache_dir else None
-                        cached_raw = ocr_raw_cache.pop(full_p, None)
-                        red_text, p_stats = cls.extract_and_redact_scanned_file(
-                            full_p,
-                            known_tckns=known_tckns,
-                            registry=registry,
-                            raw_cache_path=raw_cache_path,
-                            raw_override=cached_raw,
-                        )
-                    grand_stats["processed_items"] += 1
-                    grand_stats["last_file_stats"] = p_stats
-                    grand_stats["last_file_path"] = masked_base_rel
+                        grand_stats["last_file_stats"] = p_stats
+                        grand_stats["last_file_path"] = masked_base_rel
 
-                    # Metin belgelerinde (UDF/Word/Excel) kısa ama geçerli evrak da aktarılır; 50 karakter
-                    # eşiği yalnızca OCR türleri için (logo/boş tarama gürültüsünü elemek amacıyla) geçerlidir.
-                    if len(red_text.strip()) > (0 if ext in cls.TEXT_DOC_EXTS else 50):
-                        os.makedirs(os.path.dirname(target_dest_md), exist_ok=True)
-                        with open(target_dest_md, "w", encoding="utf-8") as wf:
-                            wf.write(red_text)
-                        _add(p_stats)
-                        grand_stats["md_transferred"] += 1
-                        if ext == ".udf":
-                            grand_stats["udf_converted"] += 1
-                            if progress_cb:
-                                progress_cb("md", masked_base_rel, grand_stats)
-                        elif ext in cls.OFFICE_DOC_EXTS:
-                            grand_stats["office_converted"] += 1
-                            if progress_cb:
-                                progress_cb("md", masked_base_rel, grand_stats)
-                        elif ext == ".pdf" and "(Yerel OCR)" not in red_text:
-                            # Metin katmanlı PDF: OCR yapılmadı, doğrudan metin çıkarıldı
-                            grand_stats["pdf_text_converted"] += 1
-                            if progress_cb:
-                                progress_cb("md", masked_base_rel, grand_stats)
+                        # Metin belgelerinde (UDF/Word/Excel) kısa ama geçerli evrak da aktarılır; 50 karakter
+                        # eşiği yalnızca OCR türleri için (logo/boş tarama gürültüsünü elemek amacıyla) geçerlidir.
+                        if len(red_text.strip()) > (0 if ext in cls.TEXT_DOC_EXTS else 50):
+                            os.makedirs(os.path.dirname(target_dest_md), exist_ok=True)
+                            with open(target_dest_md, "w", encoding="utf-8") as wf:
+                                wf.write(red_text)
+                            _add(p_stats)
+                            grand_stats["md_transferred"] += 1
+                            if ext == ".udf":
+                                grand_stats["udf_converted"] += 1
+                                if progress_cb:
+                                    progress_cb("md", masked_base_rel, grand_stats)
+                            elif ext in cls.OFFICE_DOC_EXTS:
+                                grand_stats["office_converted"] += 1
+                                if progress_cb:
+                                    progress_cb("md", masked_base_rel, grand_stats)
+                            elif ext == ".pdf" and "(Yerel OCR)" not in red_text:
+                                # Metin katmanlı PDF: OCR yapılmadı, doğrudan metin çıkarıldı
+                                grand_stats["pdf_text_converted"] += 1
+                                if progress_cb:
+                                    progress_cb("md", masked_base_rel, grand_stats)
+                            else:
+                                grand_stats["ocr_converted"] += 1
+                                ocr_converted_list.append(masked_base_rel)
+                                if progress_cb:
+                                    progress_cb("ocr", masked_base_rel, grand_stats)
+                        elif ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(full_p):
+                            # Belgeye gömülü simge/logo/imza görseli: metin beklenmez, listeyi kirletmesin
+                            grand_stats["small_images_skipped"] += 1
                         else:
-                            grand_stats["ocr_converted"] += 1
-                            ocr_converted_list.append(masked_base_rel)
-                            if progress_cb:
-                                progress_cb("ocr", masked_base_rel, grand_stats)
-                    elif ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(full_p):
-                        # Belgeye gömülü simge/logo/imza görseli: metin beklenmez, listeyi kirletmesin
-                        grand_stats["small_images_skipped"] += 1
-                    else:
+                            unprocessed_items.append((_masked_rel_path(rel_p), "metin çıkarılamadı"))
+                    except Exception as oe:
+                        grand_stats["processed_items"] += 1
                         unprocessed_items.append((_masked_rel_path(rel_p), "metin çıkarılamadı"))
-                except Exception as oe:
-                    grand_stats["processed_items"] += 1
-                    unprocessed_items.append((_masked_rel_path(rel_p), "metin çıkarılamadı"))
-                    if progress_cb:
-                        err_label = (
-                            "UDF Hatası"
-                            if ext == ".udf"
-                            else ("Office Hatası" if ext in cls.OFFICE_DOC_EXTS else "OCR Hatası")
-                        )
-                        progress_cb("error", f"{err_label} ({os.path.basename(masked_base_rel)}): {str(oe)}", grand_stats)
+                        if progress_cb:
+                            err_label = (
+                                "UDF Hatası"
+                                if ext == ".udf"
+                                else ("Office Hatası" if ext in cls.OFFICE_DOC_EXTS else "OCR Hatası")
+                            )
+                            progress_cb("error", f"{err_label} ({os.path.basename(masked_base_rel)}): {str(oe)}", grand_stats)
 
-            # 2b. Arşiv içi belgeleri işle
-            for ef_path, disp_rel, _unused_target, inner_ext, src_disp_rel in archive_doc_items:
-                masked_disp_rel = _masked_rel_path(disp_rel)
-                target_dest = os.path.join(dest_folder, masked_disp_rel)
-                masked_src_disp_rel = _masked_rel_path(src_disp_rel)
-                try:
-                    if inner_ext in (".md", ".txt"):
-                        with open(ef_path, "r", encoding="utf-8", errors="replace") as rf:
-                            raw_txt = rf.read()
-                        red_text, p_stats = cls.redact_text(raw_txt, known_tckns=known_tckns, registry=registry)
-                        os.makedirs(os.path.dirname(target_dest), exist_ok=True)
-                        with open(target_dest, "w", encoding="utf-8") as wf:
-                            wf.write(red_text)
-                        _add(p_stats)
-                        grand_stats["md_transferred"] += 1
+                # 2b. Arşiv içi belgeleri işle
+                for ef_path, disp_rel, _unused_target, inner_ext, src_disp_rel in archive_doc_items:
+                    masked_disp_rel = _masked_rel_path(disp_rel)
+                    target_dest = os.path.join(dest_folder, masked_disp_rel)
+                    masked_src_disp_rel = _masked_rel_path(src_disp_rel)
+                    try:
+                        if inner_ext in (".md", ".txt"):
+                            raw_txt = raw_text_cache.pop(ef_path, None)
+                            if raw_txt is None:
+                                with open(ef_path, "r", encoding="utf-8", errors="replace") as rf:
+                                    raw_txt = rf.read()
+                            red_text, p_stats = cls.redact_text(raw_txt, known_tckns=known_tckns, registry=registry)
+                            os.makedirs(os.path.dirname(target_dest), exist_ok=True)
+                            with open(target_dest, "w", encoding="utf-8") as wf:
+                                wf.write(red_text)
+                            _add(p_stats)
+                            grand_stats["md_transferred"] += 1
+                            grand_stats["processed_items"] += 1
+                            grand_stats["last_file_stats"] = p_stats
+                            grand_stats["last_file_path"] = masked_disp_rel
+                            if progress_cb:
+                                progress_cb("md", masked_disp_rel, grand_stats)
+                            continue
+
+                        if os.path.exists(target_dest) and os.path.getsize(target_dest) >= 50:
+                            grand_stats["processed_items"] += 1
+                            continue
+
+                        if inner_ext in cls.TEXT_DOC_EXTS:
+                            raw = raw_text_cache.pop(ef_path, None)
+                            if raw is None:
+                                raw = cls._extract_non_ocr_text(ef_path, inner_ext)
+                            if raw:
+                                red_text, p_stats = cls.redact_text(raw, known_tckns=known_tckns, registry=registry)
+                            else:
+                                red_text, p_stats = "", cls._empty_stats()
+                        else:
+                            raw_cache_path = os.path.join(ocr_cache_dir, disp_rel) if ocr_cache_dir else None
+                            cached_raw = ocr_raw_cache.pop(ef_path, None)
+                            if cached_raw is None and ef_path in step2_ocr_futs:
+                                cached_raw = cls._rebase_ocr_header(
+                                    step2_ocr_futs.pop(ef_path).result(), step2_rep_of.get(ef_path, ef_path), ef_path
+                                )
+                            red_text, p_stats = cls.extract_and_redact_scanned_file(
+                                ef_path,
+                                known_tckns=known_tckns,
+                                registry=registry,
+                                raw_cache_path=raw_cache_path,
+                                raw_override=cached_raw,
+                            )
+
                         grand_stats["processed_items"] += 1
                         grand_stats["last_file_stats"] = p_stats
                         grand_stats["last_file_path"] = masked_disp_rel
-                        if progress_cb:
-                            progress_cb("md", masked_disp_rel, grand_stats)
-                        continue
 
-                    if os.path.exists(target_dest) and os.path.getsize(target_dest) >= 50:
+                        if len(red_text.strip()) > (0 if inner_ext in cls.TEXT_DOC_EXTS else 50):
+                            os.makedirs(os.path.dirname(target_dest), exist_ok=True)
+                            with open(target_dest, "w", encoding="utf-8") as wf:
+                                wf.write(red_text)
+                            _add(p_stats)
+                            grand_stats["md_transferred"] += 1
+                            if inner_ext == ".udf":
+                                grand_stats["udf_converted"] += 1
+                                if progress_cb:
+                                    progress_cb("md", masked_disp_rel, grand_stats)
+                            elif inner_ext in cls.OFFICE_DOC_EXTS:
+                                grand_stats["office_converted"] += 1
+                                if progress_cb:
+                                    progress_cb("md", masked_disp_rel, grand_stats)
+                            else:
+                                grand_stats["ocr_converted"] += 1
+                                ocr_converted_list.append(masked_disp_rel)
+                                if progress_cb:
+                                    progress_cb("ocr", masked_disp_rel, grand_stats)
+                        else:
+                            unprocessed_items.append((masked_src_disp_rel, "metin çıkarılamadı"))
+                    except Exception as ae:
                         grand_stats["processed_items"] += 1
-                        continue
-
-                    if inner_ext in cls.TEXT_DOC_EXTS:
-                        raw = cls._extract_non_ocr_text(ef_path, inner_ext)
-                        if raw:
-                            red_text, p_stats = cls.redact_text(raw, known_tckns=known_tckns, registry=registry)
-                        else:
-                            red_text, p_stats = "", cls._empty_stats()
-                    else:
-                        raw_cache_path = os.path.join(ocr_cache_dir, disp_rel) if ocr_cache_dir else None
-                        cached_raw = ocr_raw_cache.pop(ef_path, None)
-                        red_text, p_stats = cls.extract_and_redact_scanned_file(
-                            ef_path,
-                            known_tckns=known_tckns,
-                            registry=registry,
-                            raw_cache_path=raw_cache_path,
-                            raw_override=cached_raw,
-                        )
-
-                    grand_stats["processed_items"] += 1
-                    grand_stats["last_file_stats"] = p_stats
-                    grand_stats["last_file_path"] = masked_disp_rel
-
-                    if len(red_text.strip()) > (0 if inner_ext in cls.TEXT_DOC_EXTS else 50):
-                        os.makedirs(os.path.dirname(target_dest), exist_ok=True)
-                        with open(target_dest, "w", encoding="utf-8") as wf:
-                            wf.write(red_text)
-                        _add(p_stats)
-                        grand_stats["md_transferred"] += 1
-                        if inner_ext == ".udf":
-                            grand_stats["udf_converted"] += 1
-                            if progress_cb:
-                                progress_cb("md", masked_disp_rel, grand_stats)
-                        elif inner_ext in cls.OFFICE_DOC_EXTS:
-                            grand_stats["office_converted"] += 1
-                            if progress_cb:
-                                progress_cb("md", masked_disp_rel, grand_stats)
-                        else:
-                            grand_stats["ocr_converted"] += 1
-                            ocr_converted_list.append(masked_disp_rel)
-                            if progress_cb:
-                                progress_cb("ocr", masked_disp_rel, grand_stats)
-                    else:
                         unprocessed_items.append((masked_src_disp_rel, "metin çıkarılamadı"))
-                except Exception as ae:
-                    grand_stats["processed_items"] += 1
-                    unprocessed_items.append((masked_src_disp_rel, "metin çıkarılamadı"))
-                    if progress_cb:
-                        progress_cb("error", f"Arşiv belgesi ({masked_src_disp_rel}): {str(ae)}", grand_stats)
+                        if progress_cb:
+                            progress_cb("error", f"Arşiv belgesi ({masked_src_disp_rel}): {str(ae)}", grand_stats)
+            finally:
+                if step2_ocr_pool is not None:
+                    step2_ocr_pool.shutdown(wait=True)
+                raw_text_cache.clear()
 
             # 3. Yargı PRO Manifest JSON Dosyalarını Değer Bazında Maskeleyerek Aktar
             # (AGENTS.md ve kök seviyedeki dosya-bilgileri.md / safahat.md / dava-analiz.md
@@ -8139,6 +8754,13 @@ class UyapRedactor:
                     if not cls._is_safe_src_path(full_p, real_src):
                         continue
                     rel_p = os.path.relpath(full_p, src_folder)
+                    # Açılmış EYP klasörlerindeki paket yapı dosyaları ([Content_Types].xml, _rels/, .psmdcp,
+                    # PaketOzeti/NihaiOzet .xml) belge değildir; arşiv yolundaki EYP kuralıyla aynı şekilde atlanır.
+                    rel_parts = unicodedata.normalize("NFC", rel_p).split(os.sep)
+                    if any(p.lower().endswith(".eyp") for p in rel_parts[:-1]) and (
+                        f == "[Content_Types].xml" or "_rels" in rel_parts or ext in cls.EYP_META_EXTS
+                    ):
+                        continue
                     # Yargı PRO bu dosyanın .md türevini üretmişse (ör. HTML makbuz → .md) içerik
                     # zaten aktarılmıştır; "işlenemedi" listesine yazmak yanlış alarm olur.
                     if cls._source_has_md_derivative(full_p, src_folder):
@@ -8465,6 +9087,12 @@ def main():
         help="Eski bayrak (geriye dönük uyumluluk): --ad-gorunumu=etiket ile aynı anlama gelir",
     )
     parser.add_argument(
+        "--hizli",
+        action="store_true",
+        default=False,
+        help="Hızlı mod: OCR tüm çekirdeklerle çalışır (varsayılan sessiz mod: 2 işçi, düşük öncelik; çıktı aynıdır)",
+    )
+    parser.add_argument(
         "--ad-gorunumu",
         choices=["etiket", "bas-harf", "acik"],
         default=None,
@@ -8579,6 +9207,7 @@ def main():
             mask_names=mask_names,
             mask_judicial_names=mask_judicial_names,
             ad_gorunumu=ad_gorunumu,
+            sessiz_mod=not args.hizli,
         )
     except ValueError as ve:
         print(f"Hata: {ve}", file=sys.stderr)
@@ -8619,5 +9248,32 @@ def main():
             print(f"  {lab} = {real_name}")
 
 
+def _ocr_worker_init(sessiz_mod: bool) -> None:
+    """OCR işçi süreci başlangıcı: sessiz modda düşük öncelik + macOS 'utility' QoS (verimli çekirdekler)."""
+    if not sessiz_mod:
+        return
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    try:
+        import ctypes
+        QOS_CLASS_UTILITY = 0x11
+        ctypes.CDLL("/usr/lib/libSystem.B.dylib").pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
+    except Exception:
+        pass
+
+
+def _ocr_prescan_worker(args: Tuple[str, Optional[str]]) -> Optional[str]:
+    """Çoklu süreç OCR havuzu için üst düzey işçi fonksiyonu (macOS Vision kuyruğu süreç başına seridir)."""
+    ocr_p_i, raw_cache_path_i = args
+    try:
+        return UyapRedactor._read_scanned_raw_cached(ocr_p_i, raw_cache_path=raw_cache_path_i)
+    except Exception:
+        return None
+
+
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

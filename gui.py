@@ -37,7 +37,7 @@ from tkinter import ttk, filedialog, messagebox
 from tkinter.scrolledtext import ScrolledText
 
 # Uygulama Sürümü ve Otomatik Güncelleme Kaynağı
-APP_VERSION = "1.5.6"
+APP_VERSION = "1.5.7"
 RUN_BUTTON_TEXT = "▶  Başlat"
 GITHUB_REPO = "MertAtis/Uyap-Dosya-Maskeleme-YPro"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -649,13 +649,27 @@ class GlassStatCard(tk.Frame):
             w.bind("<Leave>", self._on_leave)
         self.bind("<Configure>", self._sync_val_wrap, add="+")
 
+    def _set_val_opts(self, **opts) -> None:
+        """
+        Yalnızca gerçekten değişen seçenekleri uygular. macOS Tk'de aynı değeri yeniden vermek bile
+        yerleşim isteği → <Configure> → _sync_val_wrap zinciri üretir; arka planda (başka Space)
+        bu zincir sonsuz yeniden çizim döngüsüne dönüşüp %100 CPU ve onlarca GB bellek tüketiyordu.
+        """
+        # Tk, font gibi seçenekleri farklı biçimde döndürür (demet ↔ '{SF Pro Text} 8 bold');
+        # bu yüzden karşılaştırma son UYGULANAN değerlerle yapılır.
+        applied = self.__dict__.setdefault("_applied_val_opts", {})
+        changed = {k: v for k, v in opts.items() if k not in applied or applied[k] != v}
+        if changed:
+            self.lbl_val.config(**changed)
+            applied.update(changed)
+
     def _sync_val_wrap(self, _e=None):
         txt = self.lbl_val.cget("text")
         if len(str(txt)) > 8:
             avail = max(self.winfo_width() - 18, 70)
-            self.lbl_val.config(wraplength=avail)
+            self._set_val_opts(wraplength=avail)
         else:
-            self.lbl_val.config(wraplength=0)
+            self._set_val_opts(wraplength=0)
 
     def _on_enter(self, e):
         self.config(highlightbackground=Theme.BORDER_HOVER)
@@ -669,9 +683,11 @@ class GlassStatCard(tk.Frame):
         self.top_highlight.config(bg=self.color if is_nonzero else Theme.BG_SURFACE_ALT)
         if len(s) > 8:
             avail = max(self.winfo_width() - 18, 70)
-            self.lbl_val.config(text=s, font=self._compact_font, wraplength=avail)
+            # width=1: uzun değerin istenen genişliği kartı (ve uniform sütunları) büyütmez;
+            # etiket fill="x" ile kart genişliğini alır, metin wraplength ile satıra kırılır.
+            self._set_val_opts(text=s, font=self._compact_font, wraplength=avail, width=1)
         else:
-            self.lbl_val.config(text=s, font=self._base_font, wraplength=0)
+            self._set_val_opts(text=s, font=self._base_font, wraplength=0, width=0)
 
 
 # Eski isimle geriye dönük tam uyumluluk
@@ -901,14 +917,16 @@ class GlassStatusPill(tk.Frame):
             font=Theme.font_text(10, "normal"),
             fg=Theme.TEXT_SECONDARY,
             bg=Theme.BG_SURFACE,
-            anchor="w"
+            anchor="w",
+            width=1,  # her dosyada değişen uzun durum metni satır genişliğini/yerleşimi değiştirmez
         )
         self.lbl_text.pack(side="left", fill="x", expand=True, anchor="w")
 
     def config(self, **kwargs):
         if "text" in kwargs:
             txt = kwargs.pop("text")
-            self.lbl_text.config(text=txt)
+            if self.lbl_text.cget("text") != txt:
+                self.lbl_text.config(text=txt)
             # Otomatik durum algılama ve parıldama moduna geçiş
             txt_lower = txt.lower()
             if any(k in txt_lower for k in ["işleniyor", "başlatılıyor", "maskeleniyor", "ocr", "senkron"]):
@@ -1239,6 +1257,14 @@ class UyapRedactorApp(_AppBase):
             rb.pack(side="left", padx=(0 if idx == 0 else 2, 0))
             self.radio_ad_gorunumu[deger] = rb
 
+        # Sessiz mod (varsayılan açık): OCR 2 işçi + düşük öncelik; bilgisayar ısınmaz, çıktı aynıdır
+        self.sessiz_mod_var = tk.BooleanVar(value=True)
+        self.chk_sessiz_mod = LegalCheckToggle(
+            self.options_row,
+            text="Sessiz mod (bilgisayarı yormaz)",
+            variable=self.sessiz_mod_var,
+        )
+
         # 4. İstatistik kartları
         self.stats_frame = tk.Frame(main, bg=Theme.BG_CANVAS)
         self.stats_frame.grid(row=2, column=0, sticky="ew", pady=(0, 6))
@@ -1368,6 +1394,11 @@ class UyapRedactorApp(_AppBase):
 
         # Seçenekler satırı
         self.chk_mask_judicial_names.config(wraplength=310 if narrow else 0)
+        self.chk_sessiz_mod.grid_forget()
+        if narrow:
+            self.chk_sessiz_mod.grid(row=2, column=0, sticky="w", pady=(5, 0))
+        else:
+            self.chk_sessiz_mod.grid(row=1, column=1, sticky="e", padx=(10, 0), pady=(5, 0))
         if narrow:
             self.lbl_out_hint.pack_forget()
             self.lbl_ad_gorunumu.pack_forget()
@@ -1516,6 +1547,32 @@ class UyapRedactorApp(_AppBase):
     def _clear_logs(self):
         self.log_text.delete("1.0", tk.END)
 
+    def _apply_ui_updates(self, pending: Dict[str, object]) -> None:
+        """Birleştirilmiş durum/ilerleme/istatistik güncellemelerini tek seferde uygular."""
+        for msg_type in ("status", "progress", "stats"):
+            if msg_type not in pending:
+                continue
+            payload = pending[msg_type]
+            if msg_type == "status":
+                self.lbl_status.config(text=payload)
+            elif msg_type == "progress":
+                cur, total = payload
+                self.progress["maximum"] = max(total, 1)
+                self.progress["value"] = cur
+            elif msg_type == "stats":
+                self.card_tckn.update_value(payload.get("tckn", 0))
+                self.card_telefon.update_value(payload.get("telefon", 0))
+                self.card_seri_no.update_value(payload.get("seri_no", 0))
+                self.card_mrz.update_value(payload.get("mrz", 0))
+                self.card_iban.update_value(payload.get("iban", 0))
+                self.card_sicil.update_value(payload.get("sicil", 0))
+                self.card_adres.update_value(payload.get("adres", 0))
+                md_cnt = payload.get("md_transferred", 0)
+                udf_cnt = payload.get("udf_converted", 0)
+                office_cnt = payload.get("office_converted", 0)
+                ocr_cnt = payload.get("ocr_converted", 0)
+                self.card_files.update_value(f"{md_cnt} ({udf_cnt} UDF, {office_cnt} Office, {ocr_cnt} OCR)")
+
     def _check_queue(self):
         try:
             if not self.winfo_exists():
@@ -1532,31 +1589,21 @@ class UyapRedactorApp(_AppBase):
             self._queue_job = None
 
         has_new_log = False
+        # Yoğun işte (binlerce dosya) her mesaj için ayrı yerleşim yapmamak için durum/ilerleme/
+        # istatistik mesajlarından yalnızca bu turdaki SONUNCUSU uygulanır (görünen sonuç aynıdır).
+        pending_ui: Dict[str, object] = {}
         try:
             while True:
                 msg_type, payload = self.msg_queue.get_nowait()
+                if msg_type in ("status", "progress", "stats"):
+                    pending_ui[msg_type] = payload
+                    continue
+                if pending_ui:
+                    self._apply_ui_updates(pending_ui)
+                    pending_ui = {}
                 if msg_type == "log":
                     self._log(payload, autoscroll=False)
                     has_new_log = True
-                elif msg_type == "status":
-                    self.lbl_status.config(text=payload)
-                elif msg_type == "progress":
-                    cur, total = payload
-                    self.progress["maximum"] = max(total, 1)
-                    self.progress["value"] = cur
-                elif msg_type == "stats":
-                    self.card_tckn.update_value(payload.get("tckn", 0))
-                    self.card_telefon.update_value(payload.get("telefon", 0))
-                    self.card_seri_no.update_value(payload.get("seri_no", 0))
-                    self.card_mrz.update_value(payload.get("mrz", 0))
-                    self.card_iban.update_value(payload.get("iban", 0))
-                    self.card_sicil.update_value(payload.get("sicil", 0))
-                    self.card_adres.update_value(payload.get("adres", 0))
-                    md_cnt = payload.get("md_transferred", 0)
-                    udf_cnt = payload.get("udf_converted", 0)
-                    office_cnt = payload.get("office_converted", 0)
-                    ocr_cnt = payload.get("ocr_converted", 0)
-                    self.card_files.update_value(f"{md_cnt} ({udf_cnt} UDF, {office_cnt} Office, {ocr_cnt} OCR)")
                 elif msg_type == "done":
                     self.is_running = False
                     self.btn_run.config(state="normal", text=RUN_BUTTON_TEXT)
@@ -1643,6 +1690,11 @@ class UyapRedactorApp(_AppBase):
             pass
         except (tk.TclError, Exception):
             return
+        if pending_ui:
+            try:
+                self._apply_ui_updates(pending_ui)
+            except (tk.TclError, Exception):
+                return
 
         if has_new_log:
             try:
@@ -1806,6 +1858,7 @@ class UyapRedactorApp(_AppBase):
         ad_gorunumu = self._ad_gorunumu_secimi()
         mask_names = ad_gorunumu != "acik"
         mask_judicial_names = bool(self.mask_judicial_names_var.get())
+        sessiz_mod = bool(self.sessiz_mod_var.get())
         thread = threading.Thread(
             target=self._worker,
             args=(
@@ -1814,6 +1867,7 @@ class UyapRedactorApp(_AppBase):
                 mask_names,
                 mask_judicial_names,
                 ad_gorunumu,
+                sessiz_mod,
             ),
             daemon=True,
         )
@@ -1833,16 +1887,21 @@ class UyapRedactorApp(_AppBase):
 
     def _set_option_state(self, state):
         self.chk_mask_judicial_names.config(state=state)
+        if hasattr(self, "chk_sessiz_mod"):
+            self.chk_sessiz_mod.config(state=state)
         for rb in self.radio_ad_gorunumu.values():
             rb.config(state=state)
 
-    def _worker(self, folder, out_parent=None, mask_names=None, mask_judicial_names=None, ad_gorunumu=None):
+    def _worker(self, folder, out_parent=None, mask_names=None, mask_judicial_names=None, ad_gorunumu=None,
+                sessiz_mod=None):
         if ad_gorunumu is None:
             ad_gorunumu = self._ad_gorunumu_secimi() if mask_names is None else ("etiket" if mask_names else "acik")
         ad_gorunumu = MaskRegistry.normalize_ad_gorunumu(ad_gorunumu)
         mask_names = ad_gorunumu != "acik"
         if mask_judicial_names is None:
             mask_judicial_names = bool(self.mask_judicial_names_var.get())
+        if sessiz_mod is None:
+            sessiz_mod = bool(self.sessiz_mod_var.get()) if hasattr(self, "sessiz_mod_var") else True
         start_time = time.time()
         stage_root = None
         dest_arg = None
@@ -1903,6 +1962,7 @@ class UyapRedactorApp(_AppBase):
                     mask_names=mask_names,
                     mask_judicial_names=mask_judicial_names,
                     ad_gorunumu=ad_gorunumu,
+                    sessiz_mod=sessiz_mod,
                 )
             elif stage_root:
                 # Hazırlık klasörü geçici olduğundan varsayılan çıktı ilk kaynağın yanına yazılır
@@ -1916,6 +1976,7 @@ class UyapRedactorApp(_AppBase):
                     mask_names=mask_names,
                     mask_judicial_names=mask_judicial_names,
                     ad_gorunumu=ad_gorunumu,
+                    sessiz_mod=sessiz_mod,
                 )
             else:
                 dest_folder, final_stats = UyapRedactor.export_isolated_clean_folder(
@@ -1924,6 +1985,7 @@ class UyapRedactorApp(_AppBase):
                     mask_names=mask_names,
                     mask_judicial_names=mask_judicial_names,
                     ad_gorunumu=ad_gorunumu,
+                    sessiz_mod=sessiz_mod,
                 )
             self.last_dest_folder = dest_folder
             elapsed = time.time() - start_time
@@ -1995,5 +2057,7 @@ class UyapRedactorApp(_AppBase):
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     app = UyapRedactorApp()
     app.mainloop()
