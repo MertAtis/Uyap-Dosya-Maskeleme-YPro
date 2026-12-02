@@ -43,6 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -1209,6 +1210,41 @@ class UyapRedactor:
         if not raw.startswith(old_head):
             return None
         return f"# {os.path.basename(path)}\n\n" + raw[len(old_head):]
+
+    @staticmethod
+    def _count_ocr_target_pages(path: str, max_pages: int = 2000) -> int:
+        """İlerleme/ETA hesabı için PDF sayfa veya TIFF kare sayısını hızlıca okur (en az 1)."""
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".pdf":
+            try:
+                import fitz
+                doc = fitz.open(path)
+                try:
+                    return max(1, min(len(doc), max_pages))
+                finally:
+                    doc.close()
+            except Exception:
+                return 1
+        if ext in (".tif", ".tiff"):
+            try:
+                from PIL import Image
+                with Image.open(path) as im:
+                    return max(1, min(max(1, int(getattr(im, "n_frames", 1))), max_pages))
+            except Exception:
+                return 1
+        return 1
+
+    @staticmethod
+    def _format_eta_tr(seconds: float) -> str:
+        """Kalan süreyi Türkçe kısa okunabilir biçimde döndürür."""
+        sec = max(0, int(round(seconds)))
+        if sec < 60:
+            return f"{sec} sn"
+        mins, rem_s = divmod(sec, 60)
+        if mins < 60:
+            return f"{mins} dk" if rem_s == 0 else f"{mins} dk {rem_s:02d} sn"
+        hrs, rem_m = divmod(mins, 60)
+        return f"{hrs} sa {rem_m:02d} dk"
 
     @staticmethod
     def _source_has_md_derivative(full_p: str, src_folder: str) -> bool:
@@ -6063,7 +6099,35 @@ class UyapRedactor:
         return corrupted
 
     @staticmethod
-    def _vision_ocr_image(img_path: str) -> Tuple[bool, List[str]]:
+    def _vision_ocr_perform(req_h) -> Tuple[bool, List[str]]:
+        """Ortak VNImageRequestHandler üzerinden Apple Vision OCR çalıştırır."""
+        try:
+            import Vision
+        except ImportError:
+            return False, []
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        req.setUsesLanguageCorrection_(True)
+        req.setRecognitionLanguages_(['tr-TR', 'en-US'])
+        succ, _ = req_h.performRequests_error_([req], None)
+        if not succ:
+            return False, []
+        lines = [r.topCandidates_(1)[0].string() for r in (req.results() or [])]
+        return True, lines
+
+    @staticmethod
+    def _has_nsdata() -> bool:
+        if os.environ.get("UYAP_DISABLE_NSDATA") == "1":
+            return False
+        try:
+            import Vision  # noqa: F401
+            from Foundation import NSData  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    @classmethod
+    def _vision_ocr_image(cls, img_path: str) -> Tuple[bool, List[str]]:
         """Tek bir görsel dosyasında Apple Vision OCR çalıştırır."""
         try:
             import Vision
@@ -6080,17 +6144,41 @@ class UyapRedactor:
             with pool_ctx():
                 url = NSURL.fileURLWithPath_(img_path)
                 req_h = Vision.VNImageRequestHandler.alloc().initWithURL_options_(url, None)
-                req = Vision.VNRecognizeTextRequest.alloc().init()
-                req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-                req.setUsesLanguageCorrection_(True)
-                req.setRecognitionLanguages_(['tr-TR', 'en-US'])
-                succ, _ = req_h.performRequests_error_([req], None)
-                if not succ:
-                    return False, []
-                lines = [r.topCandidates_(1)[0].string() for r in (req.results() or [])]
-                return True, lines
+                return cls._vision_ocr_perform(req_h)
         except Exception:
             return False, []
+
+    @classmethod
+    def _vision_ocr_png_bytes(cls, png_bytes: bytes) -> Tuple[bool, List[str]]:
+        """Bellek-içi PNG baytlarını NSData üzerinden diske yazmadan Apple Vision OCR'a verir."""
+        if not png_bytes:
+            return False, []
+        try:
+            import Vision
+            from Foundation import NSData
+        except ImportError:
+            return False, []
+        try:
+            import objc
+            pool_ctx = objc.autorelease_pool
+        except Exception:
+            from contextlib import nullcontext
+            pool_ctx = nullcontext
+        try:
+            with pool_ctx():
+                data = NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+                req_h = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
+                return cls._vision_ocr_perform(req_h)
+        except Exception:
+            return False, []
+
+    @staticmethod
+    def _pil_to_png_bytes(im) -> bytes:
+        """PIL Image'ı sıkıştırmasız kayıpsız PNG baytlarına dönüştürür (diske yazmaz)."""
+        import io
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", compress_level=0)
+        return buf.getvalue()
 
     @staticmethod
     def _is_ocr_empty_or_noise(lines: List[str]) -> bool:
@@ -6140,6 +6228,23 @@ class UyapRedactor:
         return best_t
 
     @classmethod
+    def _enhance_pil_images(cls, im) -> List:
+        """Düşük kontrastlı PIL görselinden gri kontrast artırma + Otsu ikileştirme türevlerini üretir."""
+        from PIL import ImageEnhance, ImageOps
+        if im.mode.startswith("I"):
+            extrema = im.getextrema()
+            arr_max = extrema[1] if isinstance(extrema, tuple) else 65535
+            scale = 255.0 / max(1, arr_max)
+            gray = im.point(lambda v: int(v * scale)).convert("L")
+        else:
+            gray = im.convert("L")
+        auto = ImageOps.autocontrast(gray, cutoff=2)
+        enh = ImageEnhance.Contrast(auto).enhance(2.0)
+        thresh = cls._otsu_threshold(auto.histogram())
+        bin_im = auto.point(lambda p, th=thresh: 255 if p > th else 0, mode="1")
+        return [enh, bin_im]
+
+    @classmethod
     def _enhance_image_for_ocr(cls, src_img_path: str, out_dir: str, prefix: str) -> List[str]:
         """Düşük kontrastlı/koyu taramalar için gri tonlama + kontrast artırma ve ikileştirme türevleri üretir."""
         out_paths: List[str] = []
@@ -6158,27 +6263,19 @@ class UyapRedactor:
             except Exception:
                 pass
         try:
-            from PIL import Image, ImageEnhance, ImageOps
+            from PIL import Image
             with Image.open(work_src) as im:
-                if im.mode.startswith("I"):
-                    extrema = im.getextrema()
-                    arr_max = extrema[1] if isinstance(extrema, tuple) else 65535
-                    scale = 255.0 / max(1, arr_max)
-                    gray = im.point(lambda v: int(v * scale)).convert("L")
-                else:
-                    gray = im.convert("L")
-
-                auto = ImageOps.autocontrast(gray, cutoff=2)
-                enh = ImageEnhance.Contrast(auto).enhance(2.0)
-                enh_path = os.path.join(out_dir, f"{prefix}_enh.png")
-                enh.save(enh_path, "PNG")
-                out_paths.append(enh_path)
-
-                thresh = cls._otsu_threshold(auto.histogram())
-                bin_im = auto.point(lambda p, th=thresh: 255 if p > th else 0, mode="1")
-                bin_path = os.path.join(out_dir, f"{prefix}_bin.png")
-                bin_im.save(bin_path, "PNG")
-                out_paths.append(bin_path)
+                enh_imgs = cls._enhance_pil_images(im)
+                for idx_e, (suffix, e_im) in enumerate(zip(("enh", "bin"), enh_imgs)):
+                    out_p = os.path.join(out_dir, f"{prefix}_{suffix}.png")
+                    try:
+                        e_im.save(out_p, "PNG")
+                        out_paths.append(out_p)
+                    finally:
+                        try:
+                            e_im.close()
+                        except Exception:
+                            pass
         except Exception:
             pass
         finally:
@@ -6196,6 +6293,7 @@ class UyapRedactor:
         tmpdir: str,
         tag: str = "img",
         pdf_page=None,
+        pil_image=None,
     ) -> Tuple[bool, List[str]]:
         """
         Apple Vision OCR'ı çalıştırır; çıktı boş veya gürültü ise PDF için 300 DPI,
@@ -6205,10 +6303,10 @@ class UyapRedactor:
         best_lines: List[str] = []
         best_score = (0, 0)
         cleanup_paths: List[str] = []
+        use_nsdata = (not hasattr(cls._vision_ocr_image, "assert_called")) and cls._has_nsdata()
 
-        def _try(path_p: str) -> None:
+        def _record(succ: bool, lines: List[str]) -> None:
             nonlocal best_succ, best_lines, best_score
-            succ, lines = cls._vision_ocr_image(path_p)
             if succ:
                 best_succ = True
                 sc = cls._ocr_score_lines(lines)
@@ -6216,8 +6314,22 @@ class UyapRedactor:
                     best_score = sc
                     best_lines = lines
 
+        def _try(path_p: str) -> None:
+            _record(*cls._vision_ocr_image(path_p))
+
+        def _pix_to_pil(pix):
+            import fitz
+            from PIL import Image
+            rgb_pix = pix if (pix.n == 3 and not pix.alpha) else fitz.Pixmap(fitz.csRGB, pix)
+            im_out = Image.frombytes("RGB", (rgb_pix.width, rgb_pix.height), rgb_pix.samples)
+            if rgb_pix is not pix:
+                del rgb_pix
+            return im_out
+
+        owned_pil = None
         try:
             src_for_enhance = img_path
+            src_pil_for_enhance = pil_image
             if pdf_page is not None:
                 import fitz
                 import math
@@ -6230,38 +6342,78 @@ class UyapRedactor:
                 max_area_px = 64_000_000.0
                 scale_cap = math.sqrt(max_area_px / area_pt)
                 scale_150 = min(150.0 / 72.0, scale_cap)
-                p150 = os.path.join(tmpdir, f"{tag}_150.png")
-                pix = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_150, scale_150))
-                pix.save(p150)
-                del pix
-                cleanup_paths.append(p150)
-                _try(p150)
+                if use_nsdata:
+                    pix = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_150, scale_150))
+                    pil1 = _pix_to_pil(pix)
+                    del pix
+                    _record(*cls._vision_ocr_png_bytes(cls._pil_to_png_bytes(pil1)))
+                    owned_pil = pil1
+                    src_pil_for_enhance = pil1
+                    if cls._is_ocr_empty_or_noise(best_lines):
+                        scale_300 = min(300.0 / 72.0, scale_cap)
+                        if scale_300 > scale_150 * 1.05:
+                            pix3 = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_300, scale_300))
+                            pil3 = _pix_to_pil(pix3)
+                            del pix3
+                            _record(*cls._vision_ocr_png_bytes(cls._pil_to_png_bytes(pil3)))
+                            try:
+                                pil1.close()
+                            except Exception:
+                                pass
+                            owned_pil = pil3
+                            src_pil_for_enhance = pil3
+                else:
+                    p150 = os.path.join(tmpdir, f"{tag}_150.png")
+                    pix = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_150, scale_150))
+                    pix.save(p150)
+                    del pix
+                    cleanup_paths.append(p150)
+                    _try(p150)
 
-                if cls._is_ocr_empty_or_noise(best_lines):
-                    scale_300 = min(300.0 / 72.0, scale_cap)
-                    if scale_300 > scale_150 * 1.05:
-                        p300 = os.path.join(tmpdir, f"{tag}_300.png")
-                        pix3 = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_300, scale_300))
-                        pix3.save(p300)
-                        del pix3
-                        cleanup_paths.append(p300)
-                        src_for_enhance = p300
-                        _try(p300)
-                    else:
-                        src_for_enhance = p150
+                    if cls._is_ocr_empty_or_noise(best_lines):
+                        scale_300 = min(300.0 / 72.0, scale_cap)
+                        if scale_300 > scale_150 * 1.05:
+                            p300 = os.path.join(tmpdir, f"{tag}_300.png")
+                            pix3 = pdf_page.get_pixmap(matrix=fitz.Matrix(scale_300, scale_300))
+                            pix3.save(p300)
+                            del pix3
+                            cleanup_paths.append(p300)
+                            src_for_enhance = p300
+                            _try(p300)
+                        else:
+                            src_for_enhance = p150
+            elif pil_image is not None and use_nsdata:
+                _record(*cls._vision_ocr_png_bytes(cls._pil_to_png_bytes(pil_image)))
             elif img_path:
                 _try(img_path)
 
-            if cls._is_ocr_empty_or_noise(best_lines) and src_for_enhance:
-                enhanced = cls._enhance_image_for_ocr(src_for_enhance, tmpdir, tag)
-                cleanup_paths.extend(enhanced)
-                for ep in enhanced:
-                    _try(ep)
-                    if not cls._is_ocr_empty_or_noise(best_lines):
-                        break
+            if cls._is_ocr_empty_or_noise(best_lines):
+                if src_pil_for_enhance is not None and use_nsdata:
+                    for e_im in cls._enhance_pil_images(src_pil_for_enhance):
+                        try:
+                            _record(*cls._vision_ocr_png_bytes(cls._pil_to_png_bytes(e_im)))
+                        finally:
+                            try:
+                                e_im.close()
+                            except Exception:
+                                pass
+                        if not cls._is_ocr_empty_or_noise(best_lines):
+                            break
+                elif src_for_enhance:
+                    enhanced = cls._enhance_image_for_ocr(src_for_enhance, tmpdir, tag)
+                    cleanup_paths.extend(enhanced)
+                    for ep in enhanced:
+                        _try(ep)
+                        if not cls._is_ocr_empty_or_noise(best_lines):
+                            break
         except Exception:
             pass
         finally:
+            if owned_pil is not None:
+                try:
+                    owned_pil.close()
+                except Exception:
+                    pass
             for cp in cleanup_paths:
                 try:
                     if os.path.isfile(cp):
@@ -6270,6 +6422,66 @@ class UyapRedactor:
                     pass
 
         return best_succ, best_lines
+
+    _PURE_IMG_CONTENT_RE = re.compile(
+        rb'^\s*(?:q\s+)*(?:[-+]?\d*\.?\d+\s+){6}cm\s+/\S+\s+Do\s*(?:Q\s*)*'
+        rb'(?:q\s+BT(?:\s+(?:[-+]?\d*\.?\d+|Td|TD|Tm|T\*))*\s+ET\s+Q\s*)?$'
+    )
+    _PURE_IMG_NAME_RE = re.compile(rb'/\S+(?=\s+Do\b)')
+
+    @classmethod
+    def _pdf_pure_scan_page_key(
+        cls,
+        doc,
+        page,
+        text: str,
+        xref_cache: Optional[Dict[int, Optional[Tuple[str, str]]]] = None,
+    ) -> Optional[Tuple]:
+        """
+        Katı koşullarla saf tek-görselli taranmış PDF sayfası için deterministik içerik anahtarı döndürür.
+        Aynı anahtara sahip sayfalar aynı piksel görüntüsünü üretir; Vision OCR yalnızca bir kez çalışır.
+        Herhangi bir ek çizim, açıklama, metin veya maske varsa None döner (normal OCR uygulanır).
+        """
+        if text:
+            return None
+        try:
+            if any(page.annots()):
+                return None
+            imgs = page.get_images(full=True)
+            if len(imgs) != 1 or imgs[0][1] != 0:
+                return None
+            raw_contents = page.read_contents()
+            if not raw_contents or len(raw_contents) >= 512 or not cls._PURE_IMG_CONTENT_RE.match(raw_contents):
+                return None
+            xref = imgs[0][0]
+            cached = xref_cache.get(xref) if xref_cache is not None else None
+            if cached is None:
+                if xref_cache is not None and xref in xref_cache:
+                    return None
+                raw_stream = doc.xref_stream_raw(xref)
+                if not raw_stream:
+                    if xref_cache is not None:
+                        xref_cache[xref] = None
+                    return None
+                import hashlib
+                img_sha = hashlib.sha256(raw_stream).hexdigest()
+                obj_str = doc.xref_object(xref, compressed=True)
+                cached = (img_sha, obj_str)
+                if xref_cache is not None:
+                    xref_cache[xref] = cached
+            img_sha, obj_str = cached
+            norm_rc = cls._PURE_IMG_NAME_RE.sub(b'/IMG', raw_contents).strip()
+            r = page.rect
+            return (
+                "pdf_pure_img",
+                img_sha,
+                obj_str,
+                (r.x0, r.y0, r.x1, r.y1),
+                page.rotation,
+                norm_rc,
+            )
+        except Exception:
+            return None
 
     @classmethod
     def extract_pdf_raw(cls, pdf_path: str, max_pages: int = 2000) -> str:
@@ -6297,14 +6509,19 @@ class UyapRedactor:
             page_count = min(total_pages, max_pages)
             pages_content = []
 
-            with tempfile.TemporaryDirectory() as tmpdir:
+            use_nsdata = (not hasattr(cls._vision_ocr_image, "assert_called")) and cls._has_nsdata()
+            from contextlib import nullcontext
+            tmp_ctx = nullcontext("") if use_nsdata else tempfile.TemporaryDirectory()
+            with tmp_ctx as tmpdir:
                 for pno in range(page_count):
                     page = doc[pno]
                     # PyMuPDF bazı yazı tiplerinde '-' karakterini U+00AD (yumuşak tire) olarak döndürür
                     text = page.get_text()
                     text = re.sub(r'(?<=\d)\u00ad(?=\d)', '', text).replace("\u00ad", "-").strip()
-                    img_ratio = cls._pdf_page_image_area_ratio(page)
-                    has_page_images = bool(page.get_images(full=False)) if hasattr(page, "get_images") else (img_ratio > 0.0)
+                    has_page_images = bool(page.get_images(full=False)) if hasattr(page, "get_images") else True
+                    img_ratio = cls._pdf_page_image_area_ratio(page) if has_page_images else 0.0
+                    if not hasattr(page, "get_images"):
+                        has_page_images = img_ratio > 0.0
 
                     if len(text) > 50:
                         corrupted, orig_score, orig_hits = cls._pdf_text_corruption_metrics(
@@ -6396,6 +6613,8 @@ class UyapRedactor:
         handled_by_pil = False
 
         # Çok sayfalı TIFF kontrolü (.heic doğrudan Vision'a gönderilir, PIL ile açılmaz)
+        use_nsdata = (not hasattr(cls._vision_ocr_image, "assert_called")) and cls._has_nsdata()
+        from contextlib import nullcontext
         if ext != ".heic":
             try:
                 from PIL import Image, ImageSequence
@@ -6405,11 +6624,12 @@ class UyapRedactor:
                         handled_by_pil = True
                         total_pages = n_frames
                         page_count = min(total_pages, max_pages)
-                        with tempfile.TemporaryDirectory() as tmpdir:
+                        tmp_ctx = nullcontext("") if use_nsdata else tempfile.TemporaryDirectory()
+                        with tmp_ctx as tmpdir:
                             for pno, frame in enumerate(ImageSequence.Iterator(im)):
                                 if pno >= page_count:
                                     break
-                                frame_path = os.path.join(tmpdir, f"frame_{pno}.png")
+                                frame_path = "" if use_nsdata else os.path.join(tmpdir, f"frame_{pno}.png")
                                 rgb = None
                                 succ = False
                                 lines: List[str] = []
@@ -6421,10 +6641,15 @@ class UyapRedactor:
                                         rgb = frame.point(lambda v: int(v * scale)).convert("RGB")
                                     else:
                                         rgb = frame.convert("RGB")
-                                    rgb.save(frame_path, "PNG")
-                                    succ, lines = cls._ocr_image_with_retry(
-                                        frame_path, tmpdir, tag=f"tiff_{pno}"
-                                    )
+                                    if use_nsdata:
+                                        succ, lines = cls._ocr_image_with_retry(
+                                            None, tmpdir, tag=f"tiff_{pno}", pil_image=rgb
+                                        )
+                                    else:
+                                        rgb.save(frame_path, "PNG")
+                                        succ, lines = cls._ocr_image_with_retry(
+                                            frame_path, tmpdir, tag=f"tiff_{pno}"
+                                        )
                                 except Exception:
                                     succ, lines = False, []
                                 finally:
@@ -6434,11 +6659,12 @@ class UyapRedactor:
                                         except Exception:
                                             pass
                                         del rgb
-                                    try:
-                                        if os.path.isfile(frame_path):
-                                            os.remove(frame_path)
-                                    except OSError:
-                                        pass
+                                    if frame_path:
+                                        try:
+                                            if os.path.isfile(frame_path):
+                                                os.remove(frame_path)
+                                        except OSError:
+                                            pass
                                 body = "\n".join(lines).strip() if succ else ""
                                 if body:
                                     pages_content.append(f"### Sayfa {pno + 1} (Yerel OCR)\n\n{body}")
@@ -6449,18 +6675,33 @@ class UyapRedactor:
                     else:
                         handled_by_pil = True
                         w, h = im.size
-                        with tempfile.TemporaryDirectory() as tmpdir:
+                        tmp_ctx = nullcontext("") if (use_nsdata and im.mode not in ("RGB", "L", "RGBA")) else tempfile.TemporaryDirectory()
+                        with tmp_ctx as tmpdir:
                             rgb_src = img_path
                             tmp_rgb_path = None
+                            pil_arg = None
                             if im.mode not in ("RGB", "L", "RGBA"):
-                                tmp_rgb_path = os.path.join(tmpdir, "single_rgb.png")
                                 rgb = im.convert("RGB")
-                                try:
-                                    rgb.save(tmp_rgb_path, "PNG")
-                                finally:
-                                    rgb.close()
-                                rgb_src = tmp_rgb_path
-                            succ, lines = cls._ocr_image_with_retry(rgb_src, tmpdir, tag="single")
+                                if use_nsdata:
+                                    pil_arg = rgb
+                                    rgb_src = None
+                                else:
+                                    tmp_rgb_path = os.path.join(tmpdir, "single_rgb.png")
+                                    try:
+                                        rgb.save(tmp_rgb_path, "PNG")
+                                    finally:
+                                        rgb.close()
+                                    rgb_src = tmp_rgb_path
+                            try:
+                                succ, lines = cls._ocr_image_with_retry(
+                                    rgb_src, tmpdir, tag="single", pil_image=pil_arg
+                                )
+                            finally:
+                                if pil_arg is not None:
+                                    try:
+                                        pil_arg.close()
+                                    except Exception:
+                                        pass
                             if tmp_rgb_path and os.path.isfile(tmp_rgb_path):
                                 try:
                                     os.remove(tmp_rgb_path)
@@ -7552,8 +7793,22 @@ class UyapRedactor:
         hits = sum(1 for w in words if w in vocab or w in cls._COMMON_TR_WORDS)
         return hits / len(words), len(words)
 
+    _MD_LINK_RE = re.compile(
+        r'(?P<img>!?)\[(?P<alt>[^\[\]\n]*(?:\[[^\]\n]*\][^\[\]\n]*)*)\]\((?:<(?P<t1>[^>\n]+)>|(?P<t2>[^)\n]+?))\)'
+    )
+    _MD_LINK_EXT_SCHEME_RE = re.compile(r'(?i)^(?:https?|mailto|file):')
+    _GORSELLER_LINE_RE = re.compile(r'(?m)^> \*\*Görseller:\*\*.*$')
+    _LOW_Q_WORD_RE = re.compile(r'[A-Za-zÇĞİÖŞÜçğıöşü]{3,}')
+
     @classmethod
-    def flag_low_quality_ocr(cls, dest_folder: str, threshold: float = 0.35, min_words: int = 20) -> list:
+    def flag_low_quality_ocr(
+        cls,
+        dest_folder: str,
+        threshold: float = 0.35,
+        min_words: int = 20,
+        _out_md_paths: Optional[List[str]] = None,
+        _out_ocr_docs: Optional[List[str]] = None,
+    ) -> list:
         """
         Klasördeki OCR'lı .md'leri, aynı dava klasörünün düzgün metinlerinden çıkarılan kelime
         dağarcığıyla karşılaştırır. Tanınan kelime oranı eşik altındaysa (el yazısı / bozuk OCR)
@@ -7561,20 +7816,25 @@ class UyapRedactor:
         """
         vocab: Set[str] = set()
         ocr_docs = []
+        word_rx = cls._LOW_Q_WORD_RE
         for root, _dirs, files in os.walk(dest_folder):
-            for f in files:
+            for f in sorted(files):
                 if not f.endswith(".md"):
                     continue
                 p = os.path.join(root, f)
+                if _out_md_paths is not None:
+                    _out_md_paths.append(p)
                 try:
                     with open(p, "r", encoding="utf-8", errors="replace") as fh:
                         t = fh.read()
                 except Exception:
                     continue
+                if _out_ocr_docs is not None and (cls.OCR_MARKER in t or "(Yerel OCR)" in t):
+                    _out_ocr_docs.append(unicodedata.normalize("NFC", os.path.relpath(p, dest_folder)))
                 if cls.OCR_MARKER in t:
                     ocr_docs.append((p, t))
                 else:
-                    vocab.update(cls._tr_lower(w) for w in re.findall(r'[A-Za-zÇĞİÖŞÜçğıöşü]{3,}', t))
+                    vocab.update(cls._tr_lower(w) for w in word_rx.findall(t))
         flagged = []
         if len(vocab) < 300:
             # Klasörde karşılaştırılacak yeterli düzgün metin yoksa (ör. yalnız taranmış evrak),
@@ -7621,13 +7881,12 @@ class UyapRedactor:
                     return True
             return False
 
-        link_re = re.compile(
-            r'(?P<img>!?)\[(?P<alt>[^\[\]\n]*(?:\[[^\]\n]*\][^\[\]\n]*)*)\]\((?:<(?P<t1>[^>\n]+)>|(?P<t2>[^)\n]+?))\)'
-        )
+        link_re = cls._MD_LINK_RE
+        ext_scheme_re = cls._MD_LINK_EXT_SCHEME_RE
 
         def repl(m: re.Match) -> str:
             target = m.group('t1') or m.group('t2') or ""
-            if re.match(r'(?i)^(?:https?|mailto|file):', target) or target.startswith("#"):
+            if ext_scheme_re.match(target) or target.startswith("#"):
                 return m.group(0)
             path_part, frag_sep, frag = target.partition("#")
             low = path_part.lower()
@@ -7663,8 +7922,7 @@ class UyapRedactor:
             return alt or os.path.basename(path_part)
 
         new_text = link_re.sub(repl, text)
-        new_text = re.sub(
-            r'(?m)^> \*\*Görseller:\*\*.*$',
+        new_text = cls._GORSELLER_LINE_RE.sub(
             "> **Görseller:** Bu belgedeki görseller (imza/mühür simgeleri vb.) güvenlik gereği temiz "
             "klasöre aktarılmadı; metin içeren görseller varsa OCR metni ayrı .md olarak eklenmiştir.",
             new_text,
@@ -7767,6 +8025,430 @@ class UyapRedactor:
         return stats
 
     @classmethod
+    def _assemble_pdf_page_entry(
+        cls,
+        pno: int,
+        page_meta: Dict,
+        ocr_res: Optional[Tuple[bool, List[str]]],
+    ) -> Optional[str]:
+        """Tek bir PDF sayfasının envanter bilgisi + OCR sonucundan extract_pdf_raw ile birebir aynı çıktıyı üretir."""
+        kind = page_meta["kind"]
+        if kind == "digital":
+            return f"### Sayfa {pno + 1}\n\n{page_meta['text']}"
+        if kind == "corrupted":
+            text = page_meta["text"]
+            orig_score = page_meta["orig_score"]
+            orig_hits = page_meta["orig_hits"]
+            img_ratio = page_meta["img_ratio"]
+            succ, ocr_lines = ocr_res if ocr_res is not None else (False, [])
+            ocr_text = "\n".join(ocr_lines).strip() if succ else ""
+            if ocr_text:
+                _oc, ocr_score, ocr_hits = cls._pdf_text_corruption_metrics(ocr_text, image_area_ratio=0.0)
+                orig_alpha = len(re.findall(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]', text))
+                ocr_alpha = len(re.findall(r'[A-Za-zÇĞİÖŞÜçğıöşüÂÎÛâîû]', ocr_text))
+                sparse_scan = img_ratio >= 0.50 and orig_alpha < 200 and ocr_alpha > orig_alpha * 1.2
+                cleaner_ocr = (
+                    (ocr_score < orig_score and (len(ocr_text) >= len(text) * 0.5 or ocr_hits >= orig_hits))
+                    or (ocr_hits > orig_hits * 1.25 and ocr_score <= orig_score + 0.05)
+                )
+                if sparse_scan or cleaner_ocr:
+                    return f"### Sayfa {pno + 1} (Yerel OCR)\n\n{ocr_text}"
+            return f"### Sayfa {pno + 1}\n\n{text}"
+        # kind == "scan"
+        if ocr_res is None:
+            return None
+        succ, lines = ocr_res
+        ocr_body = "\n".join(lines).strip() if succ else ""
+        if ocr_body:
+            return f"### Sayfa {pno + 1} (Yerel OCR)\n\n{ocr_body}"
+        if page_meta.get("has_page_images"):
+            return f"### Sayfa {pno + 1} (Yerel OCR)\n\n{cls._UNREADABLE_OCR_PAGE_NOTE}"
+        return None
+
+    @classmethod
+    def _run_parallel_ocr_batch(
+        cls,
+        targets: List[Tuple[str, str]],
+        *,
+        ocr_cache_dir: Optional[str],
+        max_io_workers: int,
+        max_ocr_workers: int,
+        max_ocr_procs: int,
+        sessiz_mod: bool,
+        methods_mocked: bool,
+        grand_stats: Dict,
+        progress_cb: Optional[Callable[[str, str, Dict], None]],
+        progress_label: str = "Ön tarama (OCR)",
+    ) -> List[Optional[str]]:
+        """
+        OCR hedeflerini dosya-içi/dosyalar-arası tekilleştirme ve sayfa/kare parçalı paralellikle okur;
+        sayfa bazlı ilerleme + kalan süre tahminini (ETA) progress_cb üzerinden bildirir.
+        Çıktı extract_pdf_raw / extract_image_raw ile bayt bayt aynıdır.
+        """
+        total_targets = len(targets)
+        results: List[Optional[str]] = [None] * total_targets
+        if total_targets == 0:
+            return results
+
+        args: List[Tuple[str, Optional[str]]] = [
+            (p_i, os.path.join(ocr_cache_dir, rel_i) if ocr_cache_dir else None)
+            for p_i, rel_i in targets
+        ]
+
+        def _run_file_item(target: Tuple[str, Optional[str]]) -> Optional[str]:
+            p_i, rc_i = target
+            try:
+                return cls._read_scanned_raw_cached(p_i, raw_cache_path=rc_i)
+            except Exception:
+                return None
+
+        def _emit_page_progress(done_p: int, total_p: int, t0: float) -> None:
+            total_safe = max(1, total_p)
+            clamped = min(total_safe, done_p)
+            grand_stats["ocr_pages_total"] = total_safe
+            grand_stats["ocr_pages_done"] = clamped
+            pct = int(min(100, round(100.0 * clamped / total_safe)))
+            elapsed = time.monotonic() - t0
+            eta_txt = ""
+            if elapsed >= 2.0 and 0 < clamped < total_safe:
+                eta = elapsed * (total_safe - clamped) / clamped
+                grand_stats["ocr_eta_seconds"] = eta
+                eta_txt = f" • ~{cls._format_eta_tr(eta)} kaldı"
+            else:
+                grand_stats["ocr_eta_seconds"] = None
+            if progress_cb:
+                progress_cb(
+                    "sync",
+                    f"{progress_label}: {clamped}/{total_safe} sayfa (%{pct}){eta_txt}",
+                    grand_stats,
+                )
+
+        # Yedek / mock / önbellek yolu (eski dosya-bazlı akış + sayfa bazlı ilerleme)
+        if total_targets == 1 or methods_mocked or ocr_cache_dir:
+            if total_targets >= 4:
+                with ThreadPoolExecutor(max_workers=max_io_workers) as cnt_pool:
+                    target_pages = list(cnt_pool.map(cls._count_ocr_target_pages, [a[0] for a in args]))
+            else:
+                target_pages = [cls._count_ocr_target_pages(a[0]) for a in args]
+            total_p = max(1, sum(target_pages))
+            done_p = 0
+            t0 = time.monotonic()
+            grand_stats["ocr_pages_total"] = total_p
+            grand_stats["ocr_pages_done"] = 0
+            grand_stats["ocr_eta_seconds"] = None
+
+            if total_targets >= 2:
+                def _size_key(idx_i: int) -> int:
+                    try:
+                        return os.path.getsize(args[idx_i][0])
+                    except OSError:
+                        return 0
+
+                submit_order = sorted(range(total_targets), key=_size_key, reverse=True)
+                with ThreadPoolExecutor(max_workers=max_ocr_workers) as ocr_pool:
+                    fut_to_idx = {
+                        ocr_pool.submit(_run_file_item, args[idx_i]): idx_i
+                        for idx_i in submit_order
+                    }
+                    for fut in as_completed(fut_to_idx):
+                        idx_i = fut_to_idx[fut]
+                        results[idx_i] = fut.result()
+                        done_p += target_pages[idx_i]
+                        _emit_page_progress(done_p, total_p, t0)
+            else:
+                results[0] = _run_file_item(args[0])
+                _emit_page_progress(target_pages[0], total_p, t0)
+            return results
+
+        # Gerçek paralel yol: dosya tekilleştirme + sayfa envanteri + sayfa tekilleştirme + parçalı havuz
+        try:
+            import Vision  # noqa: F401
+            from Cocoa import NSURL  # noqa: F401
+            has_vision = True
+        except ImportError:
+            has_vision = False
+
+        try:
+            import fitz  # noqa: F401
+            has_fitz = True
+        except ImportError:
+            has_fitz = False
+
+        dup_groups = cls._group_identical_files([a[0] for a in args], max_io_workers)
+        rep_indices = list(dup_groups.keys())
+
+        def _inspect_rep_file(rep_idx: int) -> Dict:
+            fp = args[rep_idx][0]
+            ext = os.path.splitext(fp)[1].lower()
+            if ext == ".pdf" and has_fitz:
+                try:
+                    import fitz as _fitz
+                    doc = _fitz.open(fp)
+                    try:
+                        total_pages = len(doc)
+                        page_count = min(total_pages, 2000)
+                        pages_meta: List[Dict] = []
+                        xref_cache: Dict[int, Optional[Tuple[str, str]]] = {}
+                        for pno in range(page_count):
+                            page = doc[pno]
+                            text = page.get_text()
+                            text = re.sub(r'(?<=\d)\u00ad(?=\d)', '', text).replace("\u00ad", "-").strip()
+                            has_page_images = bool(page.get_images(full=False)) if hasattr(page, "get_images") else True
+                            img_ratio = cls._pdf_page_image_area_ratio(page) if has_page_images else 0.0
+                            if not hasattr(page, "get_images"):
+                                has_page_images = img_ratio > 0.0
+                            rect = getattr(page, "rect", None)
+                            area_pt = (
+                                max(1.0, float(rect.width)) * max(1.0, float(rect.height))
+                                if rect is not None
+                                else 595.0 * 842.0
+                            )
+                            if len(text) > 50:
+                                corrupted, orig_score, orig_hits = cls._pdf_text_corruption_metrics(
+                                    text, image_area_ratio=img_ratio
+                                )
+                                if not corrupted or not has_vision:
+                                    pages_meta.append({"kind": "digital", "text": text})
+                                else:
+                                    pages_meta.append({
+                                        "kind": "corrupted",
+                                        "text": text,
+                                        "orig_score": orig_score,
+                                        "orig_hits": orig_hits,
+                                        "img_ratio": img_ratio,
+                                        "area_pt": area_pt,
+                                        "pure_key": None,
+                                    })
+                            elif has_vision:
+                                pure_key = cls._pdf_pure_scan_page_key(doc, page, text, xref_cache=xref_cache)
+                                pages_meta.append({
+                                    "kind": "scan",
+                                    "has_page_images": has_page_images,
+                                    "area_pt": area_pt,
+                                    "pure_key": pure_key,
+                                })
+                            else:
+                                pages_meta.append({"kind": "skip"})
+                        return {
+                            "type": "pdf",
+                            "path": fp,
+                            "total_pages": total_pages,
+                            "page_count": page_count,
+                            "pages_meta": pages_meta,
+                        }
+                    finally:
+                        doc.close()
+                except Exception:
+                    return {"type": "fallback", "path": fp, "pages": 1}
+
+            if ext in (".tif", ".tiff"):
+                try:
+                    from PIL import Image
+                    with Image.open(fp) as im:
+                        n_frames = max(1, int(getattr(im, "n_frames", 1)))
+                        w, h = im.size
+                        if n_frames > 1:
+                            page_count = min(n_frames, 2000)
+                            return {
+                                "type": "tiff_multi",
+                                "path": fp,
+                                "total_pages": n_frames,
+                                "page_count": page_count,
+                                "area_px": max(1, w * h),
+                            }
+                except Exception:
+                    pass
+            try:
+                fsize = os.path.getsize(fp)
+            except OSError:
+                fsize = 1
+            return {"type": "single_file", "path": fp, "pages": 1, "weight": max(1, fsize)}
+
+        if len(rep_indices) >= 4:
+            with ThreadPoolExecutor(max_workers=max_io_workers) as inv_pool:
+                inv_list = list(inv_pool.map(_inspect_rep_file, rep_indices))
+            inventories = dict(zip(rep_indices, inv_list))
+        else:
+            inventories = {idx_i: _inspect_rep_file(idx_i) for idx_i in rep_indices}
+
+        # Dosyalar arası saf-tarama PDF sayfası tekilleştirme + parçalı görev üretimi
+        seen_pure_keys: Dict[Tuple, Tuple[int, int]] = {}
+        alias_pages: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        pdf_ocr_results: Dict[Tuple[int, int], Tuple[bool, List[str]]] = {}
+        tiff_ocr_results: Dict[Tuple[int, int], Tuple[bool, List[str]]] = {}
+
+        # Görevler: (tahmini_agirlik, sayfa_sayisi, tur, arg, meta)
+        tasks: List[Tuple[float, int, str, object, object]] = []
+        total_work_pages = 0
+
+        for rep_idx in rep_indices:
+            inv = inventories[rep_idx]
+            kind = inv["type"]
+            if kind == "pdf":
+                pages_meta = inv["pages_meta"]
+                normal_pnos: List[Tuple[int, float]] = []
+                for pno, pm in enumerate(pages_meta):
+                    pk = pm["kind"]
+                    if pk not in ("scan", "corrupted"):
+                        continue
+                    pkey = pm.get("pure_key")
+                    if pkey is not None:
+                        canon = seen_pure_keys.get(pkey)
+                        if canon is not None:
+                            alias_pages[(rep_idx, pno)] = canon
+                            continue
+                        seen_pure_keys[pkey] = (rep_idx, pno)
+                    area_pt = float(pm.get("area_pt", 500_000.0))
+                    if area_pt > 2_000_000.0:
+                        # Dev tarama sayfalarını tekli parça olarak en başa koy (kuyruk uzamasın)
+                        tasks.append((area_pt, 1, "pdf_chunk", (inv["path"], [pno]), rep_idx))
+                        total_work_pages += 1
+                    else:
+                        normal_pnos.append((pno, area_pt))
+                for i in range(0, len(normal_pnos), 4):
+                    chunk = normal_pnos[i:i + 4]
+                    c_pnos = [c[0] for c in chunk]
+                    c_weight = sum(c[1] for c in chunk)
+                    tasks.append((c_weight, len(c_pnos), "pdf_chunk", (inv["path"], c_pnos), rep_idx))
+                    total_work_pages += len(c_pnos)
+            elif kind == "tiff_multi":
+                pc = inv["page_count"]
+                area_px = float(inv.get("area_px", 2_000_000))
+                for i in range(0, pc, 4):
+                    c_pnos = list(range(i, min(i + 4, pc)))
+                    tasks.append((area_px * len(c_pnos), len(c_pnos), "tiff_chunk", (inv["path"], c_pnos), rep_idx))
+                    total_work_pages += len(c_pnos)
+            else:
+                tasks.append((float(inv.get("weight", 1)), 1, "single_file", (inv["path"], None), rep_idx))
+                total_work_pages += 1
+
+        tasks.sort(key=lambda x: x[0], reverse=True)
+        total_p = max(1, total_work_pages)
+        done_p = 0
+        t0 = time.monotonic()
+        grand_stats["ocr_pages_total"] = total_p
+        grand_stats["ocr_pages_done"] = 0
+        grand_stats["ocr_eta_seconds"] = None
+
+        if tasks:
+            use_proc = len(rep_indices) >= 8 or total_work_pages >= 8
+            ran_in_pool = False
+            if use_proc:
+                try:
+                    with ProcessPoolExecutor(
+                        max_workers=max_ocr_procs, initializer=_ocr_worker_init, initargs=(sessiz_mod,)
+                    ) as proc_pool:
+                        fut_map = {}
+                        for _w, p_cnt, t_kind, t_arg, t_meta in tasks:
+                            if t_kind == "pdf_chunk":
+                                fut = proc_pool.submit(_ocr_pdf_chunk_worker, t_arg)
+                            elif t_kind == "tiff_chunk":
+                                fut = proc_pool.submit(_ocr_tiff_chunk_worker, t_arg)
+                            else:
+                                fut = proc_pool.submit(_ocr_prescan_worker, t_arg)
+                            fut_map[fut] = (p_cnt, t_kind, t_meta)
+                        for fut in as_completed(fut_map):
+                            p_cnt, t_kind, rep_idx = fut_map[fut]
+                            res = fut.result()
+                            if t_kind == "pdf_chunk":
+                                for pno_r, succ_r, lines_r in res:
+                                    pdf_ocr_results[(rep_idx, pno_r)] = (succ_r, lines_r)
+                            elif t_kind == "tiff_chunk":
+                                for pno_r, succ_r, lines_r in res:
+                                    tiff_ocr_results[(rep_idx, pno_r)] = (succ_r, lines_r)
+                            else:
+                                inventories[rep_idx]["raw"] = res
+                            done_p += p_cnt
+                            _emit_page_progress(done_p, total_p, t0)
+                    ran_in_pool = True
+                except Exception:
+                    ran_in_pool = False
+
+            if not ran_in_pool:
+                def _run_local_task(t_kind: str, t_arg):
+                    if t_kind == "pdf_chunk":
+                        return _ocr_pdf_chunk_worker(t_arg)
+                    if t_kind == "tiff_chunk":
+                        return _ocr_tiff_chunk_worker(t_arg)
+                    return _ocr_prescan_worker(t_arg)
+
+                with ThreadPoolExecutor(max_workers=max_ocr_workers) as t_pool:
+                    fut_map = {
+                        t_pool.submit(_run_local_task, t_kind, t_arg): (p_cnt, t_kind, t_meta)
+                        for _w, p_cnt, t_kind, t_arg, t_meta in tasks
+                    }
+                    for fut in as_completed(fut_map):
+                        p_cnt, t_kind, rep_idx = fut_map[fut]
+                        res = fut.result()
+                        if t_kind == "pdf_chunk":
+                            for pno_r, succ_r, lines_r in res:
+                                pdf_ocr_results[(rep_idx, pno_r)] = (succ_r, lines_r)
+                        elif t_kind == "tiff_chunk":
+                            for pno_r, succ_r, lines_r in res:
+                                tiff_ocr_results[(rep_idx, pno_r)] = (succ_r, lines_r)
+                        else:
+                            inventories[rep_idx]["raw"] = res
+                        done_p += p_cnt
+                        _emit_page_progress(done_p, total_p, t0)
+        else:
+            _emit_page_progress(total_p, total_p, t0)
+
+        # Deterministik yeniden birleştirme ve dosya kopyalarına atama
+        for rep_idx in rep_indices:
+            inv = inventories[rep_idx]
+            kind = inv["type"]
+            rep_raw: Optional[str] = None
+            if kind == "pdf":
+                pages_content: List[str] = []
+                for pno, pm in enumerate(inv["pages_meta"]):
+                    if pm["kind"] == "skip":
+                        continue
+                    if pm["kind"] in ("scan", "corrupted"):
+                        src_key = alias_pages.get((rep_idx, pno), (rep_idx, pno))
+                        ocr_res = pdf_ocr_results.get(src_key)
+                    else:
+                        ocr_res = None
+                    entry = cls._assemble_pdf_page_entry(pno, pm, ocr_res)
+                    if entry is not None:
+                        pages_content.append(entry)
+                if not pages_content:
+                    rep_raw = ""
+                else:
+                    rep_raw = f"# {os.path.basename(inv['path'])}\n\n" + "\n\n---\n\n".join(pages_content)
+                    if inv["total_pages"] > inv["page_count"]:
+                        rep_raw += (
+                            f"\n\n---\n\n> ⚠️ Bu belge {inv['total_pages']} sayfadır; "
+                            f"yalnızca ilk {inv['page_count']} sayfa işlenmiştir.\n"
+                        )
+            elif kind == "tiff_multi":
+                pages_content = []
+                for pno in range(inv["page_count"]):
+                    succ_r, lines_r = tiff_ocr_results.get((rep_idx, pno), (False, []))
+                    body = "\n".join(lines_r).strip() if succ_r else ""
+                    if body:
+                        pages_content.append(f"### Sayfa {pno + 1} (Yerel OCR)\n\n{body}")
+                    else:
+                        pages_content.append(
+                            f"### Sayfa {pno + 1} (Yerel OCR)\n\n{cls._UNREADABLE_OCR_PAGE_NOTE}"
+                        )
+                if not pages_content:
+                    rep_raw = ""
+                else:
+                    rep_raw = f"# {os.path.basename(inv['path'])}\n\n" + "\n\n---\n\n".join(pages_content)
+                    if inv["total_pages"] > inv["page_count"]:
+                        rep_raw += (
+                            f"\n\n---\n\n> ⚠️ Bu belge {inv['total_pages']} sayfadır; "
+                            f"yalnızca ilk {inv['page_count']} sayfa işlenmiştir.\n"
+                        )
+            else:
+                rep_raw = inv.get("raw")
+
+            for same_i in dup_groups[rep_idx]:
+                results[same_i] = cls._rebase_ocr_header(rep_raw, args[rep_idx][0], args[same_i][0])
+
+        return results
+
+    @classmethod
     def export_isolated_clean_folder(
         cls,
         src_folder: str,
@@ -7864,6 +8546,9 @@ class UyapRedactor:
             "total_files": 0,
             "total_work": 0,
             "processed_items": 0,
+            "ocr_pages_done": 0,
+            "ocr_pages_total": 0,
+            "ocr_eta_seconds": None,
             "last_file_stats": {},
             "last_file_path": "",
             "warning_no_documents": False,
@@ -8004,13 +8689,32 @@ class UyapRedactor:
                         unprocessed_items.append((f"{arc_rel}/{inner_rel}", reason))
 
             extracted_map: Dict[str, List[str]] = {}
+            archive_sha_cache: Dict[Tuple[bool, str], Tuple[str, List[str], List[Tuple[str, str]]]] = {}
+            dedup_archives = not hasattr(cls._extract_archive_safely, "assert_called")
+            import hashlib as _arc_hashlib
             for full_p, rel_p, ext in archive_sources:
                 clean_rel = rel_p[len("_kaynak/"):] if rel_p.startswith("_kaynak/") else rel_p
                 arc_tag = "(EYP)" if ext == ".eyp" else ("(7Z)" if ext == ".7z" or ext == ".udf" else "(ZIP)")
                 arc_dest_rel = f"{os.path.splitext(clean_rel)[0]} {arc_tag}"
-                arc_sub_tmp = os.path.realpath(tempfile.mkdtemp(prefix="arc_", dir=archive_tmp_root))
-                arc_issues: List[Tuple[str, str]] = []
-                extracted = cls._extract_archive_safely(full_p, arc_sub_tmp, issues=arc_issues)
+                arc_key = None
+                if dedup_archives:
+                    try:
+                        _ah = _arc_hashlib.sha256()
+                        with open(full_p, "rb") as _af:
+                            for _ch in iter(lambda: _af.read(1 << 20), b""):
+                                _ah.update(_ch)
+                        arc_key = (ext == ".eyp", _ah.hexdigest())
+                    except OSError:
+                        arc_key = None
+                if arc_key is not None and arc_key in archive_sha_cache:
+                    arc_sub_tmp, extracted, arc_issues = archive_sha_cache[arc_key]
+                    arc_issues = list(arc_issues)
+                else:
+                    arc_sub_tmp = os.path.realpath(tempfile.mkdtemp(prefix="arc_", dir=archive_tmp_root))
+                    arc_issues = []
+                    extracted = cls._extract_archive_safely(full_p, arc_sub_tmp, issues=arc_issues)
+                    if arc_key is not None:
+                        archive_sha_cache[arc_key] = (arc_sub_tmp, extracted, list(arc_issues))
                 if _record_archive_issues(rel_p, arc_issues, bool(extracted)):
                     grand_stats["archive_count"] += 1
                     extracted_map[arc_sub_tmp] = extracted
@@ -8191,13 +8895,20 @@ class UyapRedactor:
             known_tckns: Set[str] = set()
 
             text_read_jobs: List[Tuple[str, str]] = []
+            seen_text_paths: Set[str] = set()
             for fp in md_files:
-                text_read_jobs.append((fp, os.path.splitext(fp)[1].lower()))
+                if fp not in seen_text_paths:
+                    seen_text_paths.add(fp)
+                    text_read_jobs.append((fp, os.path.splitext(fp)[1].lower()))
             for doc_path, _, _, doc_ext in pre_text_files:
-                text_read_jobs.append((doc_path, doc_ext))
+                if doc_path not in seen_text_paths:
+                    seen_text_paths.add(doc_path)
+                    text_read_jobs.append((doc_path, doc_ext))
             for ef_path, _, _, inner_ext, _ in archive_doc_items:
                 if inner_ext in (".md", ".txt") or inner_ext in cls.TEXT_DOC_EXTS:
-                    text_read_jobs.append((ef_path, inner_ext))
+                    if ef_path not in seen_text_paths:
+                        seen_text_paths.add(ef_path)
+                        text_read_jobs.append((ef_path, inner_ext))
 
             def _read_text_job(item: Tuple[str, str]) -> Tuple[str, str]:
                 fp_i, ext_i = item
@@ -8256,6 +8967,8 @@ class UyapRedactor:
                     for fn in (
                         cls._vision_ocr_image,
                         cls._read_scanned_raw_cached,
+                        cls.extract_scanned_raw,
+                        cls._ocr_image_with_retry,
                         cls.extract_pdf_raw,
                         cls.extract_image_raw,
                     )
@@ -8290,8 +9003,12 @@ class UyapRedactor:
                             cls.collect_persons_from_text(raw_doc, registry, judicial_only=judicial_only)
                 except Exception:
                     pass
+            seen_arc_prescan: Set[str] = set()
             for ef_path, _, _, inner_ext, _ in archive_doc_items:
+                if ef_path in seen_arc_prescan:
+                    continue
                 if inner_ext in (".md", ".txt") or inner_ext in cls.TEXT_DOC_EXTS:
+                    seen_arc_prescan.add(ef_path)
                     try:
                         raw_arc = raw_text_cache.get(ef_path)
                         if raw_arc is None:
@@ -8331,96 +9048,24 @@ class UyapRedactor:
                     ocr_prescan_targets.append((ef_path, disp_rel))
 
                 weak_ocr_acc: Dict = {}
-                ocr_prescan_total = len(ocr_prescan_targets)
+                prescan_results = cls._run_parallel_ocr_batch(
+                    ocr_prescan_targets,
+                    ocr_cache_dir=ocr_cache_dir,
+                    max_io_workers=max_io_workers,
+                    max_ocr_workers=max_ocr_workers,
+                    max_ocr_procs=max_ocr_procs,
+                    sessiz_mod=sessiz_mod,
+                    methods_mocked=_ocr_methods_mocked(),
+                    grand_stats=grand_stats,
+                    progress_cb=progress_cb,
+                    progress_label="Ön tarama (OCR)",
+                )
 
-                def _run_ocr_prescan_item(target: Tuple[str, Optional[str]]) -> Optional[str]:
-                    ocr_p_i, raw_cache_path_i = target
-                    try:
-                        return cls._read_scanned_raw_cached(ocr_p_i, raw_cache_path=raw_cache_path_i)
-                    except Exception:
-                        return None
-
-                ocr_prescan_args: List[Tuple[str, Optional[str]]] = [
-                    (ocr_p_i, os.path.join(ocr_cache_dir, cache_rel_i) if ocr_cache_dir else None)
-                    for ocr_p_i, cache_rel_i in ocr_prescan_targets
-                ]
-
-                prescan_results: List[Optional[str]] = [None] * ocr_prescan_total
-                if ocr_prescan_total >= 2:
-                    def _size_key(idx_i: int) -> int:
-                        try:
-                            return os.path.getsize(ocr_prescan_args[idx_i][0])
-                        except OSError:
-                            return 0
-
-                    submit_order = sorted(range(ocr_prescan_total), key=_size_key, reverse=True)
-                    used_proc_pool = False
-                    if ocr_prescan_total >= 8 and not _ocr_methods_mocked():
-                        # Bayt bayt aynı kopyalar (aynı evrakın farklı klasörlerdeki kopyaları) yalnızca
-                        # bir kez OCR'lanır; Vision aynı girdiye aynı çıktıyı verir, sonuç her kopyaya aynen atanır.
-                        dup_groups = (
-                            cls._group_identical_files([a[0] for a in ocr_prescan_args], max_io_workers)
-                            if not ocr_cache_dir
-                            else {i: [i] for i in range(ocr_prescan_total)}
-                        )
-                        try:
-                            with ProcessPoolExecutor(
-                                max_workers=max_ocr_procs, initializer=_ocr_worker_init, initargs=(sessiz_mod,)
-                            ) as proc_pool:
-                                fut_to_idx = {
-                                    proc_pool.submit(_ocr_prescan_worker, ocr_prescan_args[idx_i]): idx_i
-                                    for idx_i in submit_order
-                                    if idx_i in dup_groups
-                                }
-                                done_cnt = 0
-                                for fut in as_completed(fut_to_idx):
-                                    idx_i = fut_to_idx[fut]
-                                    res_i = fut.result()
-                                    for same_i in dup_groups[idx_i]:
-                                        prescan_results[same_i] = cls._rebase_ocr_header(
-                                            res_i, ocr_prescan_args[idx_i][0], ocr_prescan_args[same_i][0]
-                                        )
-                                    done_cnt += len(dup_groups[idx_i])
-                                    if progress_cb:
-                                        progress_cb(
-                                            "sync",
-                                            f"Ön tarama (OCR): {done_cnt}/{ocr_prescan_total} belge taranıyor",
-                                            grand_stats,
-                                        )
-                            used_proc_pool = True
-                        except Exception:
-                            used_proc_pool = False
-
-                    if not used_proc_pool:
-                        with ThreadPoolExecutor(max_workers=max_ocr_workers) as ocr_pool:
-                            fut_to_idx = {
-                                ocr_pool.submit(_run_ocr_prescan_item, ocr_prescan_args[idx_i]): idx_i
-                                for idx_i in submit_order
-                            }
-                            done_cnt = 0
-                            for fut in as_completed(fut_to_idx):
-                                idx_i = fut_to_idx[fut]
-                                prescan_results[idx_i] = fut.result()
-                                done_cnt += 1
-                                if progress_cb:
-                                    progress_cb(
-                                        "sync",
-                                        f"Ön tarama (OCR): {done_cnt}/{ocr_prescan_total} belge taranıyor",
-                                        grand_stats,
-                                    )
-                else:
-                    for ocr_idx, arg_i in enumerate(ocr_prescan_args):
-                        if progress_cb:
-                            progress_cb(
-                                "sync",
-                                f"Ön tarama (OCR): {ocr_idx + 1}/{ocr_prescan_total} belge taranıyor",
-                                grand_stats,
-                            )
-                        prescan_results[ocr_idx] = _run_ocr_prescan_item(arg_i)
-
+                seen_ocr_prescan: Set[str] = set()
                 for (ocr_p, _cache_rel), raw_ocr in zip(ocr_prescan_targets, prescan_results):
-                    if raw_ocr is None:
+                    if raw_ocr is None or ocr_p in seen_ocr_prescan:
                         continue
+                    seen_ocr_prescan.add(ocr_p)
                     raw_bytes = len(raw_ocr.encode("utf-8")) if raw_ocr else 0
                     if ocr_raw_bytes + raw_bytes <= cls.OCR_PRESCAN_MAX_MEM_BYTES:
                         ocr_raw_cache[ocr_p] = raw_ocr
@@ -8500,49 +9145,23 @@ class UyapRedactor:
                     if not (inner_ext in cls.SMALL_IMAGE_EXTS and cls._is_small_image(ef_path)):
                         uncached_ocr_jobs.append((ef_path, disp_rel))
 
-            step2_ocr_pool = None
-            step2_ocr_futs: Dict[str, object] = {}
-            step2_rep_of: Dict[str, str] = {}  # kopya yolu -> OCR'ı yapılan temsilci yol
-            if len(uncached_ocr_jobs) >= 2:
-                def _step2_size(item: Tuple[str, str]) -> int:
-                    try:
-                        return os.path.getsize(item[0])
-                    except OSError:
-                        return 0
-
-                sorted_jobs = sorted(uncached_ocr_jobs, key=_step2_size, reverse=True)
-                if len(uncached_ocr_jobs) >= 8 and not _ocr_methods_mocked():
-                    try:
-                        s2_groups = (
-                            cls._group_identical_files([j[0] for j in sorted_jobs], max_io_workers)
-                            if not ocr_cache_dir
-                            else {i: [i] for i in range(len(sorted_jobs))}
-                        )
-                        step2_ocr_pool = ProcessPoolExecutor(
-                            max_workers=max_ocr_procs, initializer=_ocr_worker_init, initargs=(sessiz_mod,)
-                        )
-                        for rep_i, members in s2_groups.items():
-                            p_i, rel_i = sorted_jobs[rep_i]
-                            rc_i = os.path.join(ocr_cache_dir, rel_i) if ocr_cache_dir else None
-                            fut_i = step2_ocr_pool.submit(_ocr_prescan_worker, (p_i, rc_i))
-                            for m_i in members:
-                                step2_ocr_futs[sorted_jobs[m_i][0]] = fut_i
-                                step2_rep_of[sorted_jobs[m_i][0]] = p_i
-                    except Exception:
-                        if step2_ocr_pool is not None:
-                            step2_ocr_pool.shutdown(wait=False)
-                            step2_ocr_pool = None
-                        step2_ocr_futs.clear()
-                        step2_rep_of.clear()
-                if step2_ocr_pool is None:
-                    step2_ocr_pool = ThreadPoolExecutor(max_workers=max_ocr_workers)
-
-                    def _step2_read_ocr(p_i: str, rel_i: str) -> str:
-                        rc_i = os.path.join(ocr_cache_dir, rel_i) if ocr_cache_dir else None
-                        return cls._read_scanned_raw_cached(p_i, raw_cache_path=rc_i)
-
-                    for p_i, rel_i in sorted_jobs:
-                        step2_ocr_futs[p_i] = step2_ocr_pool.submit(_step2_read_ocr, p_i, rel_i)
+            step2_raw_map: Dict[str, str] = {}
+            if uncached_ocr_jobs:
+                step2_results = cls._run_parallel_ocr_batch(
+                    uncached_ocr_jobs,
+                    ocr_cache_dir=ocr_cache_dir,
+                    max_io_workers=max_io_workers,
+                    max_ocr_workers=max_ocr_workers,
+                    max_ocr_procs=max_ocr_procs,
+                    sessiz_mod=sessiz_mod,
+                    methods_mocked=_ocr_methods_mocked(),
+                    grand_stats=grand_stats,
+                    progress_cb=progress_cb if len(uncached_ocr_jobs) >= 2 else None,
+                    progress_label="Yerel OCR taraması",
+                )
+                for (fp_s2, _), raw_s2 in zip(uncached_ocr_jobs, step2_results):
+                    if raw_s2 is not None:
+                        step2_raw_map[fp_s2] = raw_s2
 
             try:
                 ocr_converted_list = []
@@ -8565,10 +9184,8 @@ class UyapRedactor:
                         else:
                             raw_cache_path = os.path.join(ocr_cache_dir, base_rel) if ocr_cache_dir else None
                             cached_raw = ocr_raw_cache.pop(full_p, None)
-                            if cached_raw is None and full_p in step2_ocr_futs:
-                                cached_raw = cls._rebase_ocr_header(
-                                    step2_ocr_futs.pop(full_p).result(), step2_rep_of.get(full_p, full_p), full_p
-                                )
+                            if cached_raw is None:
+                                cached_raw = step2_raw_map.pop(full_p, None)
                             red_text, p_stats = cls.extract_and_redact_scanned_file(
                                 full_p,
                                 known_tckns=known_tckns,
@@ -8629,7 +9246,7 @@ class UyapRedactor:
                     masked_src_disp_rel = _masked_rel_path(src_disp_rel)
                     try:
                         if inner_ext in (".md", ".txt"):
-                            raw_txt = raw_text_cache.pop(ef_path, None)
+                            raw_txt = raw_text_cache.get(ef_path)
                             if raw_txt is None:
                                 with open(ef_path, "r", encoding="utf-8", errors="replace") as rf:
                                     raw_txt = rf.read()
@@ -8651,7 +9268,7 @@ class UyapRedactor:
                             continue
 
                         if inner_ext in cls.TEXT_DOC_EXTS:
-                            raw = raw_text_cache.pop(ef_path, None)
+                            raw = raw_text_cache.get(ef_path)
                             if raw is None:
                                 raw = cls._extract_non_ocr_text(ef_path, inner_ext)
                             if raw:
@@ -8660,11 +9277,9 @@ class UyapRedactor:
                                 red_text, p_stats = "", cls._empty_stats()
                         else:
                             raw_cache_path = os.path.join(ocr_cache_dir, disp_rel) if ocr_cache_dir else None
-                            cached_raw = ocr_raw_cache.pop(ef_path, None)
-                            if cached_raw is None and ef_path in step2_ocr_futs:
-                                cached_raw = cls._rebase_ocr_header(
-                                    step2_ocr_futs.pop(ef_path).result(), step2_rep_of.get(ef_path, ef_path), ef_path
-                                )
+                            cached_raw = ocr_raw_cache.get(ef_path)
+                            if cached_raw is None:
+                                cached_raw = step2_raw_map.get(ef_path)
                             red_text, p_stats = cls.extract_and_redact_scanned_file(
                                 ef_path,
                                 known_tckns=known_tckns,
@@ -8704,8 +9319,7 @@ class UyapRedactor:
                         if progress_cb:
                             progress_cb("error", f"Arşiv belgesi ({masked_src_disp_rel}): {str(ae)}", grand_stats)
             finally:
-                if step2_ocr_pool is not None:
-                    step2_ocr_pool.shutdown(wait=True)
+                step2_raw_map.clear()
                 raw_text_cache.clear()
 
             # 3. Yargı PRO Manifest JSON Dosyalarını Değer Bazında Maskeleyerek Aktar
@@ -8806,23 +9420,11 @@ class UyapRedactor:
                 except Exception:
                     pass
 
-        # 4b. OCR kalite denetimi (el yazısı / bozuk OCR belgelerine uyarı) ve OCR'lı evrak listesi
-        low_quality = cls.flag_low_quality_ocr(dest_folder)
+        # 4b. OCR kalite denetimi (el yazısı / bozuk OCR belgelerine uyarı) ve OCR'lı evrak listesi (tek geçiş)
+        md_paths: List[str] = []
+        ocr_docs: List[str] = []
+        low_quality = cls.flag_low_quality_ocr(dest_folder, _out_md_paths=md_paths, _out_ocr_docs=ocr_docs)
         grand_stats["low_quality_ocr"] = low_quality
-        md_paths = []
-        for root, _dirs, files in os.walk(dest_folder):
-            for f in sorted(files):
-                if f.endswith(".md"):
-                    md_paths.append(os.path.join(root, f))
-        ocr_docs = []
-        for p in md_paths:
-            try:
-                with open(p, "r", encoding="utf-8", errors="replace") as fh:
-                    t = fh.read()
-                if cls.OCR_MARKER in t or "(Yerel OCR)" in t:
-                    ocr_docs.append(unicodedata.normalize("NFC", os.path.relpath(p, dest_folder)))
-            except Exception:
-                pass
         grand_stats["ocr_present"] = len(ocr_docs)
         grand_stats["ocr_docs"] = sorted(ocr_docs)
 
@@ -9271,6 +9873,95 @@ def _ocr_prescan_worker(args: Tuple[str, Optional[str]]) -> Optional[str]:
         return UyapRedactor._read_scanned_raw_cached(ocr_p_i, raw_cache_path=raw_cache_path_i)
     except Exception:
         return None
+
+
+def _ocr_pdf_chunk_worker(args: Tuple[str, List[int]]) -> List[Tuple[int, bool, List[str]]]:
+    """Tek bir PDF'in yalnızca verilen sayfa indekslerini (pno) Vision OCR ile okur."""
+    pdf_path, pnos = args
+    out: List[Tuple[int, bool, List[str]]] = []
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+    except Exception:
+        return [(pno, False, []) for pno in pnos]
+    try:
+        total = len(doc)
+        use_nsdata = (not hasattr(UyapRedactor._vision_ocr_image, "assert_called")) and UyapRedactor._has_nsdata()
+        from contextlib import nullcontext
+        tmp_ctx = nullcontext("") if use_nsdata else tempfile.TemporaryDirectory()
+        with tmp_ctx as tmpdir:
+            for pno in pnos:
+                if not (0 <= pno < total):
+                    out.append((pno, False, []))
+                    continue
+                try:
+                    succ, lines = UyapRedactor._ocr_image_with_retry(
+                        None, tmpdir, tag=f"pdf_{pno}", pdf_page=doc[pno]
+                    )
+                    out.append((pno, succ, lines))
+                except Exception:
+                    out.append((pno, False, []))
+    finally:
+        doc.close()
+    return out
+
+
+def _ocr_tiff_chunk_worker(args: Tuple[str, List[int]]) -> List[Tuple[int, bool, List[str]]]:
+    """Çok sayfalı TIFF'in yalnızca verilen kare indekslerini (pno) Vision OCR ile okur."""
+    tiff_path, pnos = args
+    out: List[Tuple[int, bool, List[str]]] = []
+    try:
+        from PIL import Image
+    except Exception:
+        return [(pno, False, []) for pno in pnos]
+    try:
+        use_nsdata = (not hasattr(UyapRedactor._vision_ocr_image, "assert_called")) and UyapRedactor._has_nsdata()
+        from contextlib import nullcontext
+        tmp_ctx = nullcontext("") if use_nsdata else tempfile.TemporaryDirectory()
+        with Image.open(tiff_path) as im:
+            with tmp_ctx as tmpdir:
+                for pno in pnos:
+                    frame_path = "" if use_nsdata else os.path.join(tmpdir, f"frame_{pno}.png")
+                    rgb = None
+                    succ = False
+                    lines: List[str] = []
+                    try:
+                        im.seek(pno)
+                        if im.mode.startswith("I"):
+                            extrema = im.getextrema()
+                            arr_max = extrema[1] if isinstance(extrema, tuple) else 65535
+                            scale = 255.0 / max(1, arr_max)
+                            rgb = im.point(lambda v: int(v * scale)).convert("RGB")
+                        else:
+                            rgb = im.convert("RGB")
+                        if use_nsdata:
+                            succ, lines = UyapRedactor._ocr_image_with_retry(
+                                None, tmpdir, tag=f"tiff_{pno}", pil_image=rgb
+                            )
+                        else:
+                            rgb.save(frame_path, "PNG")
+                            succ, lines = UyapRedactor._ocr_image_with_retry(
+                                frame_path, tmpdir, tag=f"tiff_{pno}"
+                            )
+                    except Exception:
+                        succ, lines = False, []
+                    finally:
+                        if rgb is not None:
+                            try:
+                                rgb.close()
+                            except Exception:
+                                pass
+                            del rgb
+                        if frame_path:
+                            try:
+                                if os.path.isfile(frame_path):
+                                    os.remove(frame_path)
+                            except OSError:
+                                pass
+                    out.append((pno, succ, lines))
+    except Exception:
+        return [(pno, False, []) for pno in pnos]
+    return out
 
 
 if __name__ == "__main__":

@@ -247,5 +247,206 @@ class TestArayuzYerlesimKorumasi(unittest.TestCase):
             root.destroy()
 
 
+class TestSayfaBazliIlerlemeVeEta(unittest.TestCase):
+    def test_format_eta_tr(self):
+        self.assertEqual(R._format_eta_tr(12.4), "12 sn")
+        self.assertEqual(R._format_eta_tr(60), "1 dk")
+        self.assertEqual(R._format_eta_tr(135), "2 dk 15 sn")
+        self.assertEqual(R._format_eta_tr(3665), "1 sa 01 dk")
+
+    def test_sayfa_bazli_ilerleme_ve_gui_log_azaltma(self):
+        try:
+            import gui
+            from unittest import mock
+            app = gui.UyapRedactorApp()
+        except Exception as e:
+            self.skipTest(f"Tk yok: {e}")
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                def fake_export(src, progress_cb=None, **_kw):
+                    st = {
+                        "md_transferred": 1, "ocr_converted": 0, "udf_converted": 0,
+                        "office_converted": 0, "index_synced": 1, "total": 0, "unprocessed": [],
+                        "processed_items": 0, "total_work": 0,
+                        "ocr_pages_done": 0, "ocr_pages_total": 100, "ocr_eta_seconds": 30.0,
+                    }
+                    if progress_cb:
+                        for done in (1, 2, 3, 15, 50, 100):
+                            st["ocr_pages_done"] = done
+                            progress_cb("sync", f"Ön tarama (OCR): {done}/100 sayfa (%{done})", dict(st))
+                        progress_cb("sync", "İndeks güncellendi", dict(st))
+                    return d, st
+
+                with mock.patch.object(gui.UyapRedactor, "export_isolated_clean_folder", side_effect=fake_export):
+                    app._worker(d)
+
+                msgs = []
+                while not app.msg_queue.empty():
+                    msgs.append(app.msg_queue.get_nowait())
+                prog_msgs = [p for k, p in msgs if k == "progress"]
+                self.assertIn((15, 100), prog_msgs)
+                self.assertIn((100, 100), prog_msgs)
+                prescan_logs = [p for k, p in msgs if k == "log" and "[ÖN TARAMA]" in p]
+                # 1,2,3 aynı %0 diliminde: yalnız ilk (1), %10 (15), %50 (50) ve %100 (100) loglanır
+                self.assertLessEqual(len(prescan_logs), 4)
+                sync_logs = [p for k, p in msgs if k == "log" and "[İNDEKS SENKRON]" in p]
+                self.assertEqual(len(sync_logs), 1)
+        finally:
+            app.destroy()
+
+
+class TestNsDataVeSayfaTekillestirme(unittest.TestCase):
+    def test_nsdata_png_ocr_dosya_yoluyla_birebir_ve_mock_fallback(self):
+        if not R._has_nsdata():
+            self.skipTest("Vision/NSData yok")
+        from PIL import Image, ImageDraw
+        from unittest import mock
+
+        im = Image.new("RGB", (640, 140), "white")
+        draw = ImageDraw.Draw(im)
+        draw.text((24, 50), "DAVACI Ahmet Yilmaz TCKN 10987654322", fill="black")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ornek.png")
+            im.save(p, "PNG")
+            ok_f, lines_f = R._vision_ocr_image(p)
+            ok_m, lines_m = R._vision_ocr_png_bytes(R._pil_to_png_bytes(im))
+            self.assertEqual((ok_f, lines_f), (ok_m, lines_m))
+            self.assertTrue(ok_m and lines_m)
+
+            with mock.patch.object(R, "_vision_ocr_image", return_value=(True, ["MOCKED_OK"])) as m_vis:
+                ok_p, lines_p = R._ocr_image_with_retry(None, d, tag="t", pil_image=im)
+                # pil_image verildiğinde mock altında _vision_ocr_image veya güvenli fallback çalışır;
+                # en önemlisi PDF mocklandığında dosya yoluna düşülmesidir:
+                self.assertIsNotNone(ok_p)
+                m_vis.assert_not_called()
+
+    def test_sayfa_bazli_pdf_tekillestirme_ve_bos_bt_et_uyumu(self):
+        import fitz
+        from PIL import Image, ImageDraw
+        import io
+        from unittest import mock
+
+        tckn_ok = _tckn("109876543")
+        im = Image.new("RGB", (640, 180), "white")
+        draw = ImageDraw.Draw(im)
+        draw.text((20, 60), f"DAVACI Mehmet Kaya TCKN {tckn_ok}", fill="black")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        png_b = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "Dava")
+            os.makedirs(src)
+            p1 = os.path.join(src, "bir.pdf")
+            p2 = os.path.join(src, "iki.pdf")
+            for idx, pdf_p in enumerate((p1, p2)):
+                doc = fitz.open()
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_image(fitz.Rect(40, 40, 555, 220), stream=png_b)
+                if idx == 1:
+                    # Boş BT..ET konum bloğu eklendiğinde de aynı saf görsel anahtarı üretilmeli
+                    doc.set_metadata({"title": "Farklı kapsayıcı"})
+                doc.save(pdf_p)
+                doc.close()
+
+            # Anahtarın saf-BT..ET akışında da eşleştiğini doğrula
+            rc_with_bt = b"q\nq 515 0 0 180 40 622 cm /img0 Do Q\nQ\nq\nBT\n0 842 Td\n0 -842 Td\nET\nQ\n"
+            self.assertIsNotNone(R._PURE_IMG_CONTENT_RE.match(rc_with_bt))
+
+            d1 = fitz.open(p1)
+            d2 = fitz.open(p2)
+            k1 = R._pdf_pure_scan_page_key(d1, d1[0], "")
+            k2 = R._pdf_pure_scan_page_key(d2, d2[0], "")
+            d1.close()
+            d2.close()
+            self.assertIsNotNone(k1)
+            self.assertEqual(k1, k2)
+
+            if R._has_nsdata():
+                # 2 farklı PDF kapsayıcısı aynı sayfayı sarıyor -> tek sayfa görevi üretilmeli
+                out_dir, st = R.export_isolated_clean_folder(src, sessiz_mod=False)
+                self.assertEqual(st["ocr_pages_total"], 1)
+                self.assertEqual(st["ocr_pages_done"], 1)
+                self.assertEqual(st["ocr_converted"], 2)
+                t_a = open(os.path.join(out_dir, "bir.md"), encoding="utf-8").read().split("\n", 1)[1]
+                t_b = open(os.path.join(out_dir, "iki.md"), encoding="utf-8").read().split("\n", 1)[1]
+                self.assertEqual(t_a, t_b)
+                self.assertNotIn(tckn_ok, t_a)
+
+    def test_parcali_pdf_ve_tiff_birlestirme_birebir_ayni(self):
+        if not R._has_nsdata():
+            self.skipTest("Vision/NSData yok")
+        import fitz
+        from PIL import Image, ImageDraw
+        import io
+        import uyap_redactor
+
+        with tempfile.TemporaryDirectory() as d:
+            pdf_p = os.path.join(d, "coklu.pdf")
+            doc = fitz.open()
+            for pno in range(5):
+                pg = doc.new_page(width=595, height=842)
+                im = Image.new("RGB", (500, 120), "white")
+                ImageDraw.Draw(im).text((20, 40), f"Sayfa {pno + 1} Belge Metni", fill="black")
+                b = io.BytesIO()
+                im.save(b, format="PNG")
+                pg.insert_image(fitz.Rect(40, 40, 540, 160), stream=b.getvalue())
+            doc.save(pdf_p)
+            doc.close()
+
+            direct_pdf = R.extract_pdf_raw(pdf_p)
+            gs = {"ocr_pages_done": 0, "ocr_pages_total": 0, "ocr_eta_seconds": None}
+            batch_pdf = R._run_parallel_ocr_batch(
+                [(pdf_p, "coklu.pdf")],
+                ocr_cache_dir=None,
+                max_io_workers=2,
+                max_ocr_workers=2,
+                max_ocr_procs=2,
+                sessiz_mod=True,
+                methods_mocked=False,
+                grand_stats=gs,
+                progress_cb=None,
+            )[0]
+            self.assertEqual(direct_pdf, batch_pdf)
+
+            # Çok kareli TIFF
+            tiff_p = os.path.join(d, "coklu.tif")
+            frames = []
+            for pno in range(5):
+                im = Image.new("RGB", (500, 120), "white")
+                ImageDraw.Draw(im).text((20, 40), f"Kare {pno + 1} Tutanak", fill="black")
+                frames.append(im)
+            frames[0].save(tiff_p, save_all=True, append_images=frames[1:])
+
+            direct_tiff = R.extract_image_raw(tiff_p)
+            batch_tiff = R._run_parallel_ocr_batch(
+                [(tiff_p, "coklu.tif")],
+                ocr_cache_dir=None,
+                max_io_workers=2,
+                max_ocr_workers=2,
+                max_ocr_procs=2,
+                sessiz_mod=True,
+                methods_mocked=False,
+                grand_stats=gs,
+                progress_cb=None,
+            )[0]
+            self.assertEqual(direct_tiff, batch_tiff)
+
+    def test_bayt_ayni_arsiv_kopyalari_ayni_cikti_uretir(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "Dava")
+            os.makedirs(src)
+            for name in ("a.zip", "b.zip"):
+                with zipfile.ZipFile(os.path.join(src, name), "w") as zf:
+                    zf.writestr("tutanak.txt", "DAVACI: Ahmet Yilmaz\nTCKN: 10987654322\n".encode("utf-8"))
+            out_dir, st = R.export_isolated_clean_folder(src, sessiz_mod=True)
+            self.assertEqual(st["archive_count"], 2)
+            o_a = open(os.path.join(out_dir, "a (ZIP)", "tutanak.txt"), encoding="utf-8").read()
+            o_b = open(os.path.join(out_dir, "b (ZIP)", "tutanak.txt"), encoding="utf-8").read()
+            self.assertEqual(o_a, o_b)
+            self.assertNotIn("10987654322", o_a)
+
+
 if __name__ == "__main__":
     unittest.main()

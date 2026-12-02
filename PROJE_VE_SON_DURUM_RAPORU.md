@@ -142,42 +142,39 @@ Doğruluktan taviz vermeden Apple Vision `Accurate` OCR'ın ~20 dakikalık donan
 
 ---
 
-## 7. DEVİR NOTU — v1.5.7 (2026-12-02) — Sonraki ajan BURADAN başlasın
-
-> Bu bölüm, işi devralacak yapay zekâ ajanı / geliştirici içindir. Önce `CLAUDE.md` ve `AGENTS.md` değişmez kurallarını okuyun. Gerçek dava verisini terminale/sohbete YAZDIRMAYIN (CLAUDE.md §7).
+## 7. v1.5.7 Final Durumu (2026-12-02)
 
 ### 7.1. Durum özeti
-- Sürüm **v1.5.7 (Build 27)**; `/Applications/UYAP Maskeleme.app` bu kodla derlenip kuruldu (imza doğrulandı, `Resources/uyap_redactor.py` çalışma kopyasıyla birebir). Skill kopyaları (`~/.gemini/config/skills/uyap-pii-redactor/scripts/`) eşitlendi.
-- Testler: `PYTHONDONTWRITEBYTECODE=1 pytest -q --ignore=test_standalone_binary_qa.py` → **700 passed**; `test_standalone_binary_qa.py` → **24 passed** (çalışırken açık UYAP Maskeleme penceresi olmamalı, yoksa `close_via_command_q` testi düşer).
-- Yeni test dosyası: `test_v157_sizinti_hiz_arayuz.py` (19 test, yalnızca sentetik veri).
+- Sürüm **v1.5.7 (Build 27)**; `/Applications/UYAP Maskeleme.app` güncel standalone derleme olarak kuruldu (`codesign --verify --deep --strict` geçti). Masaüstünde `UYAP-Maskeleme.dmg` (47 MB) üretildi ve GitHub Release `v1.5.7` yayınlandı.
+- Skill kopyaları (`~/.gemini/config/skills/uyap-pii-redactor/scripts/{uyap_redactor.py,gui.py}`) çalışma kopyasıyla `cmp` ile doğrulandı.
+- Testler:
+  - `PYTHONDONTWRITEBYTECODE=1 pytest -q --ignore=test_standalone_binary_qa.py` → **706 passed** (`39.04s`)
+  - `PYTHONDONTWRITEBYTECODE=1 pytest -q test_standalone_binary_qa.py` → **24 passed** (`6.17s`)
+- Yeni test dosyası: `test_v157_sizinti_hiz_arayuz.py` (25 sentetik regresyon testi).
 
-### 7.2. Bu sürümde yapılanlar (dosya / fonksiyon)
-**Hız (çıktı birebir aynı; Burdur referans davasında 1.907 dosyanın 1.906'sı bayt-aynı, tek fark rapor tarih satırı):**
-- `UyapRedactor._group_identical_files` + `_rebase_ocr_header`: bayt-aynı PDF/TIFF kopyaları bir kez OCR'lanır, sonuç her kopyaya kendi `# <dosya adı>` başlığıyla verilir (ön tarama ve 2. adım havuzu). Vision deterministik (15/15 tekrar testi).
-- `_ocr_token_distance_cf` / `_OCR_TOKDIST_CACHE`, `_cached_rx` (`_RX_CACHE`), `MaskRegistry.known_values` önbelleği (`_kv_cache`, `label()`/`seed()` ile sıfırlanır).
-- **Sessiz mod** (`export_isolated_clean_folder(..., sessiz_mod=True)` varsayılan; GUI'de `chk_sessiz_mod` / `sessiz_mod_var` varsayılan işaretli; CLI'de `--hizli` ile kapatılır): OCR 2 işçi + `_ocr_worker_init` (os.nice(10) + macOS QoS `utility`). Ölçüm: 60 dosyada 6 işçi/normal 27 sn, 2 işçi/utility 37 sn, 2/background 51 sn, 3/utility 39 sn.
+### 7.2. v1.5.7'de yapılanlar (dosya / fonksiyon)
+**Sayfa bazlı OCR hızlandırma (%100 bayt-bayt aynı çıktı):**
+- `_pdf_pure_scan_page_key` (`doc.xref_stream_raw` + `doc.xref_object` + `_PURE_IMG_CONTENT_RE` boş `BT..ET` kapsamı): farklı PDF kapsayıcılarında paketlenmiş bayt-aynı taranmış sayfalar dosyalar arası tekilleştirilir.
+- `_run_parallel_ocr_batch` + `_ocr_pdf_chunk_worker` / `_ocr_tiff_chunk_worker`: çok sayfalı PDF ve çok kareli TIFF'ler 4'er sayfa/karelik parçalara bölünerek (`ProcessPoolExecutor`, dev >2M pt² sayfalar tekli yüksek öncelikli) paralel işlenir.
+- Bayt-aynı arşiv tekilleştirme (`archive_sha_cache` + `seen_text_paths`): aynı `.7z`/`.zip`/`.eyp` arşivi tek kez açılıp ayrıştırılır.
+- Bellek-içi `NSData` PNG (`_vision_ocr_png_bytes`, `_pil_to_png_bytes`) ve tek-geçişli 4b/4c son işleme (`flag_low_quality_ocr(..., _out_md_paths, _out_ocr_docs)`, sınıf sabiti `_MD_LINK_RE`).
+- `UyapRedactor._group_identical_files` + `_rebase_ocr_header`, `_ocr_token_distance_cf` / `_OCR_TOKDIST_CACHE`, `_cached_rx`, `MaskRegistry.known_values` önbelleği.
+- **Reddedilen (geri alındı):** Çözünürlük düşürme, Vision `Fast` tanıma, `.md` türevli PDF'leri atlama ve `CGImage` piksel yolu (2 PDF kopyasında 1 bayt fark oluşturduğu için geri alındı).
+- **Sessiz mod** (`sessiz_mod=True` varsayılan; GUI'de `chk_sessiz_mod`, CLI'de `--hizli` ile kapatılır): OCR 2 işçi + `_ocr_worker_init` (`os.nice(10)` + macOS `utility` QoS).
 
-**Arayüz donması / 80 GB bellek (KRİTİK, düzeltildi):** `GlassStatCard._set_val_opts` artık yalnızca değişen seçeneği uygular (son UYGULANAN değerle karşılaştırır; Tk font'u demet ↔ `'{SF Pro Text} 8 bold'` farklı döndürdüğü için eski kod her güncellemede yerleşim tetikliyordu). Uzun değerde `lbl_val` `width=1`. `GlassStatusPill` metni değişmediyse yeniden ayarlanmaz, `width=1`. `_check_queue` → `_apply_ui_updates`: tur başına yalnızca son durum/ilerleme/istatistik uygulanır. Eski sürümde iş bitince GUI "İşleniyor… OCR 1800/3127"de donup %100 CPU ve 80 GB fiziksel bellek tüketiyordu; yeni sürümde iş sonrası %0 CPU / ~157 MB doğrulandı.
+**Sayfa bazlı ilerleme ve arayüz:**
+- `export_isolated_clean_folder` ön taramada sayfa bazlı `ocr_pages_done` / `ocr_pages_total` / `ocr_eta_seconds` ve `_format_eta_tr` ile kalan süre tahmini üretir.
+- `gui.py`: `GlassProgressBar` ön tarama boyunca sayfa bazlı ilerler; log kutusuna yalnız %10'luk dilimlerde `👁️ [ÖN TARAMA]` satırı yazılır. `GlassStatCard._set_val_opts`, `GlassStatusPill` ve `_apply_ui_updates` yerleşim/bellek döngüsü düzeltildi.
 
-**Sızıntı düzeltmeleri (gerçek davada `audit_output.py` ile bulundu):**
-- `redact_tckn` 1A-1c `_TCKN_GROUPED_RE`: "V.D.No : 123 456 789 01" — gruplu 11 hane, bilinen TCKN ise her düzende; değilse yalnız 3-3-3-2 + TCKN algoritması.
-- `redact_iban` 2A-4 `_IBAN_CHECKSUM_RE` + `_iban_mod97_ok`: önceki sözcüğe yapışık veya "T R" ayrık IBAN, yalnız mod-97 tutarsa.
-- `redact_phone`: yalnız SONDAKİ "/" ("Telefon/Fax: 05xx…/") 0/+90 önekli+ayraçlı veya telefon bağlamlı numarada artık engel değil; öndeki "/" (esas no) koruması aynen.
-- `redact_mrz` 4. adım `_MRZ_CHEVRON_LINE_RE`: `<<<` içeren OCR'ı bozuk kimlik MRZ satırı (ad-soyad/TCKN parçası içerir) tamamen `[MRZ_n]`.
+**Sızıntı ve kapsam:**
+- Gruplu TCKN (`_TCKN_GROUPED_RE`), yapışık/ayrık IBAN (`_IBAN_CHECKSUM_RE`), sonda `/` olan telefon, bozuk MRZ (`_MRZ_CHEVRON_LINE_RE`).
+- `.7z` arşivleri (`_extract_7z_safely` / `/usr/bin/tar`) ve 7z imzalı `.udf` (`_is_7z_file`) desteği; EYP paket yapı dosyaları işlenemeyen listesine yazılmaz.
 
-**Kapsam:** `.7z` arşivleri (`ARCHIVE_EXTS`, `_extract_7z_safely`: macOS yerleşik `/usr/bin/tar` = bsdtar; liste ön denetimi, `..`/mutlak yol/boyut/üye sınırı, sembolik bağ silme) ve 7z imzalı `.udf` (`_is_7z_file`) açılıp maskelenir; çıktı klasör etiketi `(7Z)`. Açılmış EYP klasörlerindeki paket yapı dosyaları (`[Content_Types].xml`, `_rels/`, `.psmdcp`, `PaketOzeti.xml`) artık "işlenemedi" listesine yazılmaz.
-
-### 7.3. AÇIK İŞLER (öncelik sırasıyla)
-1. **Burdur referans davasında son sürümle tam doğrulama YAPILMADI.** Sızıntı düzeltmeleri + 7z + sessiz moddan sonra uçtan uca çalıştırma, devir anında app içinde sürüyordu (pil %16, şarjsız). Yapılacak: çıktı klasörünü silip yeniden üret, `python3 audit_output.py "<kaynak>" "<kaynak> (Maskelenmis AI)"` çalıştır. Beklenen: A) bölümünde TCKN/IBAN/telefon = 0 ve 7z içeriği (26 PDF + 17 xlsx; 21 kopya + 1 `.7z.udf`) çıktıda maskeli. `--details` dosyasını YALNIZCA geçici dizine yaz ve sonra sil.
-2. **"Maskesiz adres (kişi): 1"** bulgusu incelenmedi (denetim değer olarak "99" gibi kısa bir parça döndürdü, bağlam bulunamadı). Denetim aracının yanlış pozitifi olabilir; doğrula.
-3. **İlerleme göstergesi yanıltıcı:** ön tarama "Ön tarama (OCR): 85/2531 belge" diye dosya sayar; dosyalar büyükten küçüğe işlendiği için sayı sürenin %90'ına kadar düşük kalır. Sayfa/bayt bazlı ilerleme + kalan süre tahmini yapılmalı (`export_isolated_clean_folder` içindeki `progress_cb("sync", ...)` çağrıları).
-4. **Kullanıcı kararı bekleyen hız seçenekleri:** (A) GUI'de "Hızlı" seçeneği zaten var (sessiz modu kapatmak) — süre ~8,5 dk; (B) **kalıcı OCR önbelleği** (dosya SHA-256 → OCR metni, macOS Anahtar Zinciri anahtarıyla şifreli, uygulama destek dizininde) — aynı dava ikinci kez ~1–2 dk. B, "ham veri diske yazılmaz" ilkesini esnetir; kullanıcı onayı olmadan yapma. (C) Vision `Fast` tanıma ÖNERİLMEZ (TCKN/ad kaçırma riski).
-5. **Bilinen hız tabanı:** Burdur davasında ~2.800 gerçekten taranmış sayfa (1.614 PDF sayfası + 1.185 TIFF karesi) var; M2'de tam güçle Vision ≈ 8 dk. Eski sürümlerle kapsam farkı ~%4 (TIFF 60 sayfa sınırı, bozuk katman, PNG). Çözünürlük düşürme denendi: 25 sayfanın 3'ünde OCR metni, 2'sinde rakam dizileri değişti → REDDEDİLDİ. `.md` türevli PDF'leri atlamak: yalnız 63 sayfa kazandırır ve kâtip/savcı kaybı yaptırdığı biliniyor → REDDEDİLDİ.
-6. **Kaspersky (`kavd`) çalışma sırasında ~%150 CPU** harcıyor (her okunan/yazılan dosyayı tarıyor). Kullanıcıya dava klasörü ve app için tarama istisnası önerildi; güvenlik ayarı olduğu için kodla değiştirilmemeli.
-7. Git: bu çalışma `v1.5.7-hiz-sizinti-arayuz` dalında commit'lendi, push/PR YAPILMADI. GitHub Release (AutoUpdater) için sürüm yayınlanmadı.
-
-### 7.4. Ölçüm/denetim yaparken dikkat (bu oturumda yaşanan hatalar)
-- OCR süreç havuzu `spawn` kullanır: ölçüm betiklerini **stdin'den (`python3 - <<EOF`) çalıştırmayın** ve dosyadan çalıştırırken `if __name__ == "__main__":` koruması koyun; aksi halde alt süreçler ana betiği bulamaz ya da tüm işi baştan tekrarlar, sahipsiz kalıp saatlerce CPU yakar. İş sonunda `pgrep -f spawn_main` ile kalıntı süreç kontrol edin.
-- Bir çalıştırma sürerken ikinci bir ölçüm başlatmayın (süreler kirlenir).
-- Çıktı klasörü doluyken yeniden çalıştırmak 2. adımda OCR'ı atlar → ölçüm öncesi `(Maskelenmis AI)` klasörünü silin.
-- Pilde ve özellikle %20 altında macOS işlemciyi kısar; süre ölçümünü şarjda yapın.
+### 7.3. Burdur referans davası doğrulama özeti (anonim)
+- **Hız (hızlı mod, `sessiz_mod=False`):**
+  - Önceki baseline (`v1.5.7` başlangıç): **477,10 sn** (~7 dk 57 sn, şarjda)
+  - Tur 2b (sayfa tekilleştirme + `xref_stream_raw` + parçalı paralellik + arşiv tekilleştirme): **299,54 sn** (~4 dk 59 sn, şarjda, **-%37,2**)
+  - Final (`NSData` PNG + tek geçişli 4b): **326,81 sn** (pil modunda; aynı tur `UYAP_DISABLE_NSDATA=1` referansıyla **323,87 sn**, bayt-bayt **2.853 / 2.853 dosya `0` fark**).
+- **Kapsam & Sayaçlar:** `md=3124`, `ocr=1249`, `office=374`, `archive=22`, `7z çıktısı=946 .md`, `total_masks=49.339` (`114` kişi).
+- **`audit_output.py` (`ad_gorunumu="etiket"`):** TCKN (bitişik/kaynak/OCR) = `0`, IBAN (ham/kaynak/çok-satırlı) = `0`, Cep Telefonu = `0`, Kişi Ad-Soyadı = `0`, İkili dosya = `0`, Eşleme sızıntısı = `0`, Tarih/Esas/Tutar/Kanun korunumu = **`%100.00`**.
+- **İleriki adres iyileştirmesi için gözlem (çıktı korunumu nedeniyle v1.5.7'de dokunulmadı):** Yeni açılan 7z `.xlsx` tablolarında `NO:.. D:.. MAH. .. CAD./SOK.` ters sırası (2 benzersiz satır × 22 kopya = 44), 1 adet `kurum`/`kisi` bağlam farkı (`**ADRES .. :**`) ve 104 `addr_prefix` (102'si satır sonu `\n[ADRES_n]`) saptandı; sonraki minor sürümde ele alınabilir.

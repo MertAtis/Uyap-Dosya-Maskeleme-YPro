@@ -1915,6 +1915,8 @@ class UyapRedactorApp(_AppBase):
             f"{'='*64}\n"
         ))
 
+        last_prescan_bucket = [-1]
+
         def progress_cb(evt, msg_or_path, stats):
             cur = stats.get("processed_items", 0)
             tot = stats.get("total_work", stats.get("total_files", 1))
@@ -1940,7 +1942,19 @@ class UyapRedactorApp(_AppBase):
                 self.msg_queue.put(("stats", stats))
             elif evt == "sync":
                 self.msg_queue.put(("status", msg_or_path))
-                self.msg_queue.put(("log", f"🔄 [İNDEKS SENKRON] {msg_or_path}\n"))
+                ocr_tot = stats.get("ocr_pages_total", 0)
+                ocr_cur = stats.get("ocr_pages_done", 0)
+                if ocr_tot > 0 and "Ön tarama" in msg_or_path:
+                    self.msg_queue.put(("progress", (min(ocr_cur, ocr_tot), ocr_tot)))
+                    pct = int(min(100, round(100.0 * ocr_cur / ocr_tot)))
+                    bucket = pct // 10
+                    if last_prescan_bucket[0] < 0 or bucket > last_prescan_bucket[0] or ocr_cur >= ocr_tot:
+                        last_prescan_bucket[0] = bucket
+                        self.msg_queue.put(("log", f"👁️ [ÖN TARAMA] {msg_or_path}\n"))
+                elif "Ön tarama" not in msg_or_path:
+                    self.msg_queue.put(("log", f"🔄 [İNDEKS SENKRON] {msg_or_path}\n"))
+                else:
+                    self.msg_queue.put(("log", f"👁️ [ÖN TARAMA] {msg_or_path}\n"))
                 self.msg_queue.put(("stats", stats))
             elif evt == "error":
                 self.msg_queue.put(("log", f"⚠️ [HATA] {msg_or_path}\n"))
