@@ -201,10 +201,13 @@ class TestSessizMod(unittest.TestCase):
         except Exception as e:
             self.skipTest(f"Tk yok: {e}")
         try:
-            self.assertTrue(app.sessiz_mod_var.get())
+            self.assertFalse(app.sessiz_mod_var.get())
             with tempfile.TemporaryDirectory() as d:
                 with mock.patch.object(gui.UyapRedactor, "export_isolated_clean_folder",
                                        return_value=(d, {"md_transferred": 0, "unprocessed": []})) as m:
+                    app.sessiz_mod_var.set(True)
+                    app._worker(d)
+                    self.assertIs(m.call_args.kwargs["sessiz_mod"], True)
                     app.sessiz_mod_var.set(False)
                     app._worker(d)
                     self.assertIs(m.call_args.kwargs["sessiz_mod"], False)

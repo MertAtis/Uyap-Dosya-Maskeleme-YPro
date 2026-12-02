@@ -1229,7 +1229,7 @@ class UyapRedactorApp(_AppBase):
             variable=self.mask_judicial_names_var,
         )
         self.chk_mask_judicial_names.grid(row=0, column=0, sticky="w")
-        self.ad_gorunumu_var = tk.StringVar(value="etiket")
+        self.ad_gorunumu_var = tk.StringVar(value="acik")
         self.ad_row = tk.Frame(self.options_row, bg=Theme.BG_SURFACE)
         self.ad_row.grid(row=1, column=0, sticky="w", pady=(5, 0))
         self.lbl_ad_gorunumu = tk.Label(
@@ -1257,8 +1257,8 @@ class UyapRedactorApp(_AppBase):
             rb.pack(side="left", padx=(0 if idx == 0 else 2, 0))
             self.radio_ad_gorunumu[deger] = rb
 
-        # Sessiz mod (varsayılan açık): OCR 2 işçi + düşük öncelik; bilgisayar ısınmaz, çıktı aynıdır
-        self.sessiz_mod_var = tk.BooleanVar(value=True)
+        # Sessiz mod (varsayılan kapalı = hızlı çok çekirdekli OCR; açılırsa 2 işçi + düşük öncelik)
+        self.sessiz_mod_var = tk.BooleanVar(value=False)
         self.chk_sessiz_mod = LegalCheckToggle(
             self.options_row,
             text="Sessiz mod (bilgisayarı yormaz)",
@@ -1874,9 +1874,9 @@ class UyapRedactorApp(_AppBase):
         thread.start()
 
     AD_GORUNUMU_SECENEKLERI = (
-        ("etiket", "Takma ad"),
-        ("bas_harf", "Ad + baş harf"),
         ("acik", "Açık ad"),
+        ("bas_harf", "Ad + baş harf"),
+        ("etiket", "Takma ad"),
     )
 
     def _ad_gorunumu_secimi(self):

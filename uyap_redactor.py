@@ -5850,12 +5850,19 @@ class UyapRedactor:
         t, _ = cls.redact_account(t, registry=learn)
         cls.redact_sicil(t, registry=learn)
 
+    _ADRES_DEDUP_HINT_RE = re.compile(
+        r'(\[ADRES_\d+\] \(([^)\r\n]+)\))[ \t,/\-]+'
+        r'([A-Za-zÇĞİÖŞÜçğıöşü]+(?:[ \t,/\-]+[A-Za-zÇĞİÖŞÜçğıöşü]+)?)(?![A-Za-zÇĞİÖŞÜçğıöşü\'])'
+    )
+    _ADRES_DEDUP_SEP_RE = re.compile(r'[\s/,\-]+')
+
     @classmethod
     def redact_text(
         cls,
         text: str,
         known_tckns: Optional[Set[str]] = None,
         registry: Optional[MaskRegistry] = None,
+        ocr_fuzzy: Optional[bool] = None,
     ) -> Tuple[str, Dict[str, int]]:
         """
         Tüm katmanları sırasıyla uygulayarak metni maskeler.
@@ -5897,21 +5904,16 @@ class UyapRedactor:
         # Katman 7: Açık Adres
         t, stats["adres"] = cls.redact_address(t, registry=registry)
 
-        if registry is not None:
+        if registry is not None and "[ADRES_" in t:
             def _dedup_adres_hint(m: re.Match) -> str:
-                norm_hint = re.sub(r'[\s/,\-]+', ' ', _tr_lower(m.group(2))).strip()
-                norm_after = re.sub(r'[\s/,\-]+', ' ', _tr_lower(m.group(3))).strip()
+                norm_hint = cls._ADRES_DEDUP_SEP_RE.sub(' ', _tr_lower(m.group(2))).strip()
+                norm_after = cls._ADRES_DEDUP_SEP_RE.sub(' ', _tr_lower(m.group(3))).strip()
                 return m.group(1) if norm_hint == norm_after else m.group(0)
 
-            t = re.sub(
-                r'(\[ADRES_\d+\] \(([^)\r\n]+)\))[ \t,/\-]+'
-                r'([A-Za-zÇĞİÖŞÜçğıöşü]+(?:[ \t,/\-]+[A-Za-zÇĞİÖŞÜçğıöşü]+)?)(?![A-Za-zÇĞİÖŞÜçğıöşü\'])',
-                _dedup_adres_hint,
-                t,
-            )
+            t = cls._ADRES_DEDUP_HINT_RE.sub(_dedup_adres_hint, t)
 
         # Katman 8: Gerçek kişi ad-soyadları (en son çalışır: adres/sicil bağlamları korunur)
-        t, stats["kisi"] = cls.redact_names(t, registry=registry)
+        t, stats["kisi"] = cls.redact_names(t, registry=registry, ocr_fuzzy=ocr_fuzzy)
         t, link_kisi = cls._redact_md_link_targets(t, registry=registry)
         stats["kisi"] += link_kisi
         t = cls._redact_file_heading_lines(t, known_tckns=known_tckns, registry=registry)
@@ -9385,7 +9387,9 @@ class UyapRedactor:
                             if raw is None:
                                 raw = cls._extract_non_ocr_text(full_p, ext)
                             if raw:
-                                red_text, p_stats = cls.redact_text(raw, known_tckns=known_tckns, registry=registry)
+                                red_text, p_stats = cls.redact_text(
+                                    raw, known_tckns=known_tckns, registry=registry, ocr_fuzzy=False
+                                )
                             else:
                                 red_text, p_stats = "", cls._empty_stats()
                         else:
@@ -9479,7 +9483,9 @@ class UyapRedactor:
                             if raw is None:
                                 raw = cls._extract_non_ocr_text(ef_path, inner_ext)
                             if raw:
-                                red_text, p_stats = cls.redact_text(raw, known_tckns=known_tckns, registry=registry)
+                                red_text, p_stats = cls.redact_text(
+                                    raw, known_tckns=known_tckns, registry=registry, ocr_fuzzy=False
+                                )
                             else:
                                 red_text, p_stats = "", cls._empty_stats()
                         else:

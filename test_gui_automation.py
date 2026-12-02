@@ -1090,7 +1090,7 @@ class TestPersonPseudonymGUI(unittest.TestCase):
         self.assertFalse(hasattr(self.app, "_restore_names_action"))
 
     def test_ad_gorunumu_radio_and_judicial_checkbox_default_and_independent(self):
-        self.assertEqual(self.app.ad_gorunumu_var.get(), "etiket")
+        self.assertEqual(self.app.ad_gorunumu_var.get(), "acik")
         self.assertTrue(self.app.mask_judicial_names_var.get())
 
         with tempfile.TemporaryDirectory() as d:
